@@ -1,0 +1,156 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --og-bg: #0A0D14;
+    --og-sidebar: #07090F;
+    --og-surface: #111622;
+    --og-surface-elevated: #161D2D;
+    --og-border: #1E293B;
+    --og-text: #F1F5F9;
+    --og-text-muted: #94A3B8;
+    --og-accent-cinema: #2563EB;
+    --og-accent-music: #06B6D4;
+    --og-accent-radio: #F59E0B;
+    --og-accent-books: #8B5CF6;
+  }
+
+  html,
+  body {
+    background-color: var(--og-bg);
+    color: var(--og-text);
+    font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    color-scheme: dark;
+    overflow-x: hidden;
+    overscroll-behavior-y: contain;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  a,
+  select,
+  input[type="range"] {
+    touch-action: manipulation;
+  }
+
+  html[data-theme="oled"] {
+    --og-bg: #000000;
+    --og-sidebar: #000000;
+    --og-surface: #07080D;
+    --og-surface-elevated: #0E111A;
+    --og-border: #171D2B;
+  }
+
+  html[data-theme="gold"] {
+    --og-bg: #0B0907;
+    --og-sidebar: #080604;
+    --og-surface: #14100C;
+    --og-surface-elevated: #1D1710;
+    --og-accent-cinema: #F59E0B;
+  }
+
+  html[data-theme="emerald"] {
+    --og-bg: #060D0B;
+    --og-sidebar: #040907;
+    --og-surface: #0C1612;
+    --og-surface-elevated: #12211B;
+    --og-accent-cinema: #10B981;
+  }
+
+  html[data-theme="crimson"] {
+    --og-bg: #0D0709;
+    --og-sidebar: #080405;
+    --og-surface: #170C10;
+    --og-surface-elevated: #221118;
+    --og-accent-cinema: #EF4444;
+  }
+
+  html[data-density="compact"] main {
+    font-size: 0.94rem;
+  }
+
+  html[data-density="cozy"] main {
+    font-size: 1.04rem;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  .font-serif-reader {
+    font-family: "Lora", Georgia, serif;
+  }
+
+  .font-mono-data {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  *:focus-visible {
+    outline: 2px solid #2563EB;
+    outline-offset: 2px;
+  }
+}
+
+/* Hide scrollbars cleanly for horizontal streaming swimlanes */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Custom sleek dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1E293B;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #334155;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+/* 10-Foot TV / Remote D-Pad Mode */
+html.tv-mode {
+  font-size: 17px;
+}
+
+html.tv-mode button:focus,
+html.tv-mode a:focus,
+html.tv-mode select:focus,
+html.tv-mode input:focus {
+  outline: 3px solid #38BDF8 !important;
+  outline-offset: 3px !important;
+  box-shadow: 0 0 0 6px rgba(56, 189, 248, 0.22) !important;
+  transform: scale(1.02);
+  transition: transform 140ms ease, box-shadow 140ms ease;
+  z-index: 20;
+}
+

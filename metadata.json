@@ -1,0 +1,8 @@
+{
+  "name": "Remix OmniGrid",
+  "description": "Unified self-hosted media streaming platform for Cinema \u0026 TV, Studio Music, Live Radio with dynamic ICY artwork, and E-Books, Comics \u0026 Audiobooks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
