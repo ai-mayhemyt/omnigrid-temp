@@ -94,8 +94,51 @@ test('mergeClientPreferences deep-merges EQ, Shorts prefs, and theme settings wi
 
 test('isMaskedSecret and extractLegacyVaultToken reject redacted placeholders', () => {
   assert.equal(isMaskedSecret('••••••••'), true);
+  assert.equal(isMaskedSecret('••••_999'), true);
   assert.equal(isMaskedSecret('[REDACTED]'), true);
   assert.equal(isMaskedSecret('mg_real_token'), false);
   assert.equal(extractLegacyVaultToken({ bridgeToken: '[REDACTED]' }), '');
   assert.equal(extractLegacyVaultToken({ bridgeToken: 'mg_restored_key' }), 'mg_restored_key');
+});
+
+test('mergeClientPreferences merges homeHiddenSections without overwriting sibling keys and allows explicit {} reset', () => {
+  const merged = mergeClientPreferences(
+    { homeHiddenSections: { music: true } },
+    { homeHiddenSections: { comics: true } }
+  );
+  assert.deepEqual(merged.homeHiddenSections, { music: true, comics: true });
+  const reset = mergeClientPreferences(merged, { homeHiddenSections: {} });
+  assert.deepEqual(reset.homeHiddenSections, {});
+});
+
+test('mergeClientPreferences preserves Shorts discovery topics, platforms, and blocked creators across partial updates', () => {
+  const merged = mergeClientPreferences(
+    {
+      shortsPreferences: {
+        discoverEnabled: true,
+        discoverTopics: ['TV Show Clips', 'Movie Scenes'],
+        discoverPlatforms: ['youtube', 'tiktok', 'instagram', 'reddit'],
+        blockedCreatorKeys: ['spam1'],
+        orderMode: 'algorithm',
+      },
+    },
+    {
+      shortsPreferences: {
+        discoverTopics: ['TV Show Clips', 'Sitcom Moments'],
+        muted: false,
+      },
+    }
+  );
+
+  assert.equal(merged.shortsPreferences?.discoverEnabled, true);
+  assert.equal(merged.shortsPreferences?.orderMode, 'algorithm');
+  assert.equal(merged.shortsPreferences?.muted, false);
+  assert.deepEqual(merged.shortsPreferences?.discoverTopics, ['TV Show Clips', 'Sitcom Moments']);
+  assert.deepEqual(merged.shortsPreferences?.discoverPlatforms, [
+    'youtube',
+    'tiktok',
+    'instagram',
+    'reddit',
+  ]);
+  assert.deepEqual(merged.shortsPreferences?.blockedCreatorKeys, ['spam1']);
 });

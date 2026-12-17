@@ -333,6 +333,9 @@ export default function App() {
   const [ytWatchQueue, setYtWatchQueue] = useState<YouTubeQueueEntry[]>(() =>
     loadJsonStorage<YouTubeQueueEntry[]>('omnigrid_yt_queue_v1', [])
   );
+  const [homeHiddenSections, setHomeHiddenSections] = useState<Record<string, boolean>>(() =>
+    loadJsonStorage<Record<string, boolean>>('omnigrid_home_sections_v1', {})
+  );
   const shortsFeedsHydratedRef = useRef(false);
   const initialBridgeAutoSyncDoneRef = useRef(false);
   const [requestedYouTubeChannelQuery, setRequestedYouTubeChannelQuery] = useState<string | null>(
@@ -947,6 +950,12 @@ export default function App() {
           if (Array.isArray(cp.ytWatchQueue) && cp.ytWatchQueue.length > 0) {
             setYtWatchQueue(cp.ytWatchQueue);
           }
+          if (cp.homeHiddenSections && typeof cp.homeHiddenSections === 'object') {
+            setHomeHiddenSections((prev) => ({
+              ...prev,
+              ...cp.homeHiddenSections,
+            }));
+          }
         }
 
         if (res.config.ytFolderChannelOverrides) {
@@ -1284,6 +1293,7 @@ export default function App() {
           audioEqSettings: audioDsp.eqSettings,
           shortsPreferences,
           ytWatchQueue,
+          homeHiddenSections,
         },
         ytFolderChannelOverrides,
         ytVideoChannelOverrides,
@@ -1303,6 +1313,7 @@ export default function App() {
     audioDsp.eqSettings,
     shortsPreferences,
     ytWatchQueue,
+    homeHiddenSections,
     ytFolderChannelOverrides,
     ytVideoChannelOverrides,
   ]);
@@ -2684,7 +2695,11 @@ export default function App() {
       tv: tvShowItems.length,
       livetv: liveTvChannels.length,
       youtube: youtubeDownloadedItems.length + youtubeChannels.length,
-      shorts: shortsAndGalleryItems.length,
+      shorts:
+        shortsAndGalleryItems.length +
+        shortsCreatorFeeds.length +
+        youtubeChannels.reduce((acc, ch) => acc + (ch.shorts?.length || 0), 0) +
+        (shortsPreferences?.discoverEnabled !== false ? 1 : 0),
       music: musicItems.length,
       podcasts: podcastFeeds.length,
       comics: comicBookItems.length,
@@ -2698,8 +2713,10 @@ export default function App() {
       tvShowItems.length,
       liveTvChannels.length,
       youtubeDownloadedItems.length,
-      youtubeChannels.length,
+      youtubeChannels,
       shortsAndGalleryItems.length,
+      shortsCreatorFeeds.length,
+      shortsPreferences?.discoverEnabled,
       musicItems.length,
       podcastFeeds.length,
       comicBookItems.length,
@@ -3763,6 +3780,8 @@ export default function App() {
               onPlayLiveTv={handleHomePlayLiveTv}
               onOpenBook={handleHomeOpenBook}
               onOpenLocalFiles={handleOpenLocalMediaDialog}
+              hiddenSections={homeHiddenSections}
+              onChangeHiddenSections={setHomeHiddenSections}
             />
           )}
 

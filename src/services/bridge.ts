@@ -28,6 +28,7 @@ import {
   ServerConfigResponse,
   ServerDirectoryConfig,
   ShortsCreatorFeed,
+  ShortsDiscoverResponse,
   ShortsFeedVideo,
   TranscodeQuality,
   TranscodeTestResponse,
@@ -1594,3 +1595,29 @@ export async function searchYouTubeChannels(
   return Array.isArray(data.results) ? data.results : [];
 }
 
+export async function fetchDiscoveredShorts(options: {
+  topics: string[];
+  platforms: string[];
+  q?: string;
+  refresh?: boolean;
+}): Promise<ShortsDiscoverResponse> {
+  const params = new URLSearchParams();
+  if (options.topics.length > 0) {
+    params.set('topics', options.topics.join(','));
+  }
+  if (options.platforms.length > 0) {
+    params.set('platforms', options.platforms.join(','));
+  }
+  if (options.q?.trim()) {
+    params.set('q', options.q.trim());
+  }
+  if (options.refresh) {
+    params.set('refresh', '1');
+  }
+  const res = await fetch(`/api/shorts/discover?${params.toString()}`);
+  const data = (await res.json().catch(() => ({}))) as ShortsDiscoverResponse & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Could not discover Shorts (${res.status})`);
+  }
+  return data;
+}

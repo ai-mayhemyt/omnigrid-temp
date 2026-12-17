@@ -3,7 +3,7 @@ import type { ServerDirectoryConfig } from '../types/omnigrid';
 export function isMaskedSecret(val?: string | null): boolean {
   if (!val) return false;
   const trimmed = String(val).trim();
-  return /^[•*]+$/.test(trimmed) || trimmed === '[REDACTED]';
+  return /^[•*]{4,}/.test(trimmed) || trimmed === '[REDACTED]';
 }
 
 export function resolveMergedBridgeToken(options: {
@@ -53,6 +53,28 @@ export function mergeClientPreferences(
             ...(cur.audioEqSettings || {}),
             ...(inc.audioEqSettings || {}),
           } as NonNullable<ServerDirectoryConfig['clientPreferences']>['audioEqSettings'],
+        }
+      : {}),
+    ...(cur.homeHiddenSections || inc.homeHiddenSections
+      ? {
+          homeHiddenSections:
+            inc.homeHiddenSections && Object.keys(inc.homeHiddenSections).length === 0
+              ? {}
+              : {
+                  ...(cur.homeHiddenSections || {}),
+                  ...(inc.homeHiddenSections || {}),
+                },
+        }
+      : {}),
+    ...(cur.radioFavorites || inc.radioFavorites
+      ? {
+          radioFavorites:
+            inc.radioFavorites && Object.keys(inc.radioFavorites).length === 0
+              ? {}
+              : {
+                  ...(cur.radioFavorites || {}),
+                  ...(inc.radioFavorites || {}),
+                },
         }
       : {}),
     ...(hasShortsPatch
