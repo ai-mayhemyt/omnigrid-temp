@@ -46,6 +46,7 @@ import {
   HistoryImportResult,
   LibraryVisibilityMode,
   OmniGridThemePreset,
+  PillarId,
   ScrobbleConfig,
   ServerBrowseResponse,
   ServerCatalogResponse,
@@ -63,9 +64,19 @@ import {
 import { fetchWebhookConfig, saveWebhookConfig, testWebhookConfig } from '../services/bridge-pro';
 import { fetchScrobbleConfig, importWatchHistory, saveScrobbleConfig } from '../services/bridge-mega';
 import { PWAInstallButton } from './PWAInstallButton';
-import { UpdateAndInstallCard } from './UpdateAndInstallCard';
 
-interface SettingsViewProps {
+export type SettingsSectionFilter = 'all' | 'libraries' | 'integrations' | 'appearance';
+
+export interface MobileNavCandidateOption {
+  id: PillarId;
+  label: string;
+}
+
+export interface SettingsViewProps {
+  visibleSection?: SettingsSectionFilter;
+  mobileNavMiddleTabs?: PillarId[];
+  mobileNavOptions?: MobileNavCandidateOption[];
+  onChangeMobileNavMiddleTabs?: (tabs: PillarId[]) => void;
   settings: BridgeSettings;
   serverConfig: ServerDirectoryConfig;
   serverConfigLoaded: boolean;
@@ -276,6 +287,23 @@ function getDraftDirs(
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
+  visibleSection = 'all',
+  mobileNavMiddleTabs = ['shorts'],
+  mobileNavOptions = [
+    { id: 'shorts', label: 'Shorts' },
+    { id: 'movies', label: 'Movies' },
+    { id: 'tv', label: 'TV Shows' },
+    { id: 'livetv', label: 'Live TV' },
+    { id: 'youtube', label: 'YouTube' },
+    { id: 'music', label: 'Music' },
+    { id: 'podcasts', label: 'Podcasts' },
+    { id: 'comics', label: 'Comics' },
+    { id: 'books', label: 'Books' },
+    { id: 'collections', label: 'Collections' },
+    { id: 'grab', label: 'Remote Grab' },
+    { id: 'admin', label: 'Dashboard' },
+  ],
+  onChangeMobileNavMiddleTabs,
   settings,
   serverConfig,
   serverConfigLoaded,
@@ -324,19 +352,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onAutoWatchUpdated,
   onRescanNow,
 }) => {
-  const [draft, setDraft] = useState<BridgeSettings>(settings);
-  const [serverDraft, setServerDraft] = useState<ServerDirectoryConfig>(serverConfig);
+  const [draft, setDraftState] = useState<BridgeSettings>(settings);
+  const [serverDraft, setServerDraftState] = useState<ServerDirectoryConfig>(serverConfig);
+  const bridgeDirtyRef = useRef(false);
+  const dirsDirtyRef = useRef(false);
+
+  const setDraft: React.Dispatch<React.SetStateAction<BridgeSettings>> = (val) => {
+    bridgeDirtyRef.current = true;
+    setDraftState(val);
+  };
+  const setServerDraft: React.Dispatch<React.SetStateAction<ServerDirectoryConfig>> = (val) => {
+    dirsDirtyRef.current = true;
+    setServerDraftState(val);
+  };
+
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
   const [autoWatch, setAutoWatch] = useState<AutoWatchConfig | null>(null);
   const [autoWatchRunning, setAutoWatchRunning] = useState(false);
   const [showBridgeToken, setShowBridgeToken] = useState(false);
   const [savingBridgeOnly, setSavingBridgeOnly] = useState(false);
   const [bridgeSaveMessage, setBridgeSaveMessage] = useState<string | null>(null);
-  const [bridgeSaveError, setBridgeSaveError] = useState<string | null>(null);
-  const dirtyBridgeFieldsRef = useRef<{ serverUrl: boolean; token: boolean }>({
-    serverUrl: false,
-    token: false,
-  });
 
   // Auto-detect libraries state
   const [discoverRootPath, setDiscoverRootPath] = useState('');
@@ -363,15 +398,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [browseError, setBrowseError] = useState<string | null>(null);
 
   useEffect(() => {
-    setDraft((prev) => ({
-      ...settings,
-      serverUrl: dirtyBridgeFieldsRef.current.serverUrl ? prev.serverUrl : settings.serverUrl,
-      token: dirtyBridgeFieldsRef.current.token ? prev.token : settings.token,
-    }));
+    if (!bridgeDirtyRef.current) {
+      setDraftState(settings);
+    }
   }, [settings]);
 
   useEffect(() => {
-    setServerDraft(serverConfig);
+    if (!dirsDirtyRef.current) {
+      setServerDraftState(serverConfig);
+    }
   }, [serverConfig]);
 
   useEffect(() => {
@@ -718,31 +753,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       libraryStates: serverDraft.libraryStates || {},
       customLibraries: cleanedCustom,
     });
+    dirsDirtyRef.current = false;
   };
 
   const handleSaveBridge = async (e: React.FormEvent) => {
     e.preventDefault();
     setBridgeSaveMessage(null);
-    setBridgeSaveError(null);
-    dirtyBridgeFieldsRef.current = { serverUrl: false, token: false };
     await onSaveAndTest(draft);
+    bridgeDirtyRef.current = false;
+    setBridgeSaveMessage(
+      draft.token.trim()
+        ? 'MediaGrabber key & bridge settings verified and saved.'
+        : 'Bridge settings verified and saved.'
+    );
   };
 
   const handleSaveBridgeKeyOnly = async () => {
     if (!onSaveBridgeOnly) return;
     setSavingBridgeOnly(true);
     setBridgeSaveMessage(null);
-    setBridgeSaveError(null);
     try {
       await onSaveBridgeOnly(draft, false);
-      dirtyBridgeFieldsRef.current = { serverUrl: false, token: false };
+      bridgeDirtyRef.current = false;
       setBridgeSaveMessage(
         `Saved MediaGrabber key & bridge settings persistently to ${serverConfigPath || 'server config'}.`
       );
-    } catch (err) {
-      setBridgeSaveError(
-        err instanceof Error ? err.message : 'Failed to save MediaGrabber bridge settings.'
-      );
+    } catch {
+      setBridgeSaveMessage('Failed to save MediaGrabber bridge settings.');
     } finally {
       setSavingBridgeOnly(false);
     }
@@ -750,19 +787,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleClearBridgeKey = async () => {
     const cleared: BridgeSettings = { ...draft, token: '' };
-    setDraft(cleared);
+    setDraftState(cleared);
+    bridgeDirtyRef.current = false;
     if (!onSaveBridgeOnly) return;
     setSavingBridgeOnly(true);
     setBridgeSaveMessage(null);
-    setBridgeSaveError(null);
     try {
       await onSaveBridgeOnly(cleared, true);
-      dirtyBridgeFieldsRef.current = { serverUrl: false, token: false };
       setBridgeSaveMessage('Cleared saved MediaGrabber API key.');
-    } catch (err) {
-      setBridgeSaveError(
-        err instanceof Error ? err.message : 'Failed to clear MediaGrabber API key.'
-      );
+    } catch {
+      setBridgeSaveMessage('Failed to clear MediaGrabber API key.');
     } finally {
       setSavingBridgeOnly(false);
     }
@@ -775,6 +809,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       liveTvM3uUrl: draft.liveTvM3uUrl,
       liveTvEpgUrl: draft.liveTvEpgUrl,
     });
+    bridgeDirtyRef.current = false;
   };
 
   const handleCopyCommand = async (id: string, cmd: string) => {
@@ -788,20 +823,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const isWindowsHost = serverPlatform === 'win32';
+  const showLibraries = visibleSection === 'all' || visibleSection === 'libraries';
+  const showIntegrations = visibleSection === 'all' || visibleSection === 'integrations';
+  const showAppearance = visibleSection === 'all' || visibleSection === 'appearance';
 
   return (
     <div className="max-w-4xl space-y-8 pb-10">
-      <div>
-        <h1 className="font-display text-2xl font-bold text-[#F1F5F9]">
-          Server Library Folders, Bridge & Live TV Settings
-        </h1>
-        <p className="text-sm text-[#94A3B8]">
-          Configure real filesystem directories on your Linux or Windows server, attach Live TV M3U
-          + XMLTV EPG feeds, or connect an optional MediaGrabber companion instance.
-        </p>
-      </div>
+      {visibleSection === 'all' && (
+        <div>
+          <h1 className="font-display text-2xl font-bold text-[#F1F5F9]">
+            Server Library Folders, Bridge &amp; Live TV Settings
+          </h1>
+          <p className="text-sm text-[#94A3B8]">
+            Configure real filesystem directories on your Linux or Windows server, attach Live TV M3U
+            + XMLTV EPG feeds, or connect an optional MediaGrabber companion instance.
+          </p>
+        </div>
+      )}
 
       {/* 1. Server-Side Library Directories Card */}
+      {showLibraries && (
+      <>
       <form
         onSubmit={handleSaveDirectories}
         className="space-y-5 rounded-xl border border-[#1E293B] bg-[#111622] p-6"
@@ -1429,72 +1471,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </form>
 
-      {/* 2. Live TV M3U & XMLTV EPG Settings */}
-      <form
-        onSubmit={handleSaveLiveTv}
-        className="space-y-5 rounded-xl border border-[#1E293B] bg-[#111622] p-6"
-      >
-        <div className="flex items-center gap-3 border-b border-[#1E293B] pb-4">
-          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#38BDF8]/15 text-[#38BDF8]">
-            <Tv size={20} />
-          </div>
-          <div>
-            <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
-              Live TV M3U Tuner & XMLTV Program Guide
-            </h2>
-            <p className="text-xs text-[#94A3B8]">
-              Live TV channels stay dedicated to the Live TV tuner & guide (excluded from Recently
-              Added).
-            </p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 gap-4">
-          <div className="space-y-1.5">
-            <label htmlFor="m3u-url" className="block text-xs font-medium text-[#94A3B8]">
-              Live TV M3U / M3U8 Tuner Playlist URL
-            </label>
-            <input
-              id="m3u-url"
-              type="url"
-              value={draft.liveTvM3uUrl}
-              onChange={(e) => setDraft({ ...draft, liveTvM3uUrl: e.target.value })}
-              placeholder="https://example.com/channels.m3u8"
-              className="h-10 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-[#F1F5F9]"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="epg-url" className="block text-xs font-medium text-[#94A3B8]">
-              Live TV XMLTV Guide (EPG) URL
-            </label>
-            <input
-              id="epg-url"
-              type="url"
-              value={draft.liveTvEpgUrl}
-              onChange={(e) => setDraft({ ...draft, liveTvEpgUrl: e.target.value })}
-              placeholder="https://example.com/epg.xml"
-              className="h-10 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-[#F1F5F9]"
-            />
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E293B] pt-4">
-          <p className="font-mono-data text-xs text-[#94A3B8]">
-            Live TV: {liveTvChannelCount} channels · {liveTvProgramCount} EPG listings
+      {/* Local Browser Media Files Card */}
+      <section className="flex flex-col justify-between gap-4 rounded-xl border border-[#1E293B] bg-[#111622] p-6 sm:flex-row sm:items-center">
+        <div className="space-y-1">
+          <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+            Browser-Loaded Media Files
+          </h2>
+          <p className="text-xs text-[#94A3B8]">
+            Load `.mp4`, `.mkv`, `.flac`, `.mp3`, `.lrc`, `.vtt`, `.epub`, `.cbz`, `.pdf`, or `.m4b`
+            files directly in your browser—saved persistently across restarts. Saved:{' '}
+            <span className="font-mono-data text-[#F1F5F9]">{localItemCount}</span> items.
           </p>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          {localItemCount > 0 && (
+            <button
+              type="button"
+              onClick={onClearLocalFiles}
+              className="rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 py-2 text-xs font-medium text-[#94A3B8] hover:text-white whitespace-nowrap shrink-0"
+            >
+              Clear Browser Files
+            </button>
+          )}
           <button
-            type="submit"
-            disabled={isSyncingLiveTv}
-            className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50 whitespace-nowrap shrink-0"
+            type="button"
+            onClick={onOpenLocalFiles}
+            className="inline-flex items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] whitespace-nowrap shrink-0"
           >
-            <RefreshCw size={15} className={isSyncingLiveTv ? 'animate-spin' : ''} />
-            {isSyncingLiveTv ? 'Syncing Live TV...' : 'Save & Sync Live TV'}
+            <FolderOpen size={15} />
+            Select Media Files
           </button>
         </div>
-      </form>
+      </section>
+      </>
+      )}
 
-      {/* 3. MediaGrabber Companion Bridge */}
+      {/* 2. Live TV M3U & XMLTV EPG Settings + MediaGrabber Companion Bridge */}
+      {showIntegrations && (
+      <>
+      {/* 2. MediaGrabber Companion Bridge */}
       <form
         onSubmit={handleSaveBridge}
         className="space-y-5 rounded-xl border border-[#1E293B] bg-[#111622] p-6"
@@ -1523,10 +1538,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               id="bridge-url"
               type="url"
               value={draft.serverUrl}
-              onChange={(e) => {
-                dirtyBridgeFieldsRef.current.serverUrl = true;
-                setDraft({ ...draft, serverUrl: e.target.value });
-              }}
+              onChange={(e) => setDraft({ ...draft, serverUrl: e.target.value })}
               placeholder="http://127.0.0.1:3000"
               className="h-10 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-sm text-[#F1F5F9]"
             />
@@ -1548,10 +1560,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 id="bridge-token"
                 type={showBridgeToken ? 'text' : 'password'}
                 value={draft.token}
-                onChange={(e) => {
-                  dirtyBridgeFieldsRef.current.token = true;
-                  setDraft({ ...draft, token: e.target.value });
-                }}
+                onChange={(e) => setDraft({ ...draft, token: e.target.value })}
                 placeholder="mg_..."
                 className="h-10 min-w-0 flex-1 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-sm text-[#F1F5F9]"
               />
@@ -1626,13 +1635,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
 
-        {bridgeSaveError && (
-          <div className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-950/20 px-3 py-2.5 text-xs text-red-200">
-            <AlertCircle size={15} className="shrink-0 text-red-400" />
-            <span>{bridgeSaveError}</span>
-          </div>
-        )}
-
         {connectionError && (
           <div className="flex items-start gap-2.5 rounded-lg border border-red-500/30 bg-red-950/20 p-3 text-xs text-red-200">
             <AlertCircle size={16} className="mt-0.5 shrink-0 text-red-400" />
@@ -1681,6 +1683,173 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </div>
       </form>
+
+      {/* Live TV M3U & XMLTV EPG Settings */}
+      <form
+        onSubmit={handleSaveLiveTv}
+        className="space-y-5 rounded-xl border border-[#1E293B] bg-[#111622] p-6"
+      >
+        <div className="flex items-center gap-3 border-b border-[#1E293B] pb-4">
+          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#38BDF8]/15 text-[#38BDF8]">
+            <Tv size={20} />
+          </div>
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+              Live TV M3U Tuner &amp; XMLTV Program Guide
+            </h2>
+            <p className="text-xs text-[#94A3B8]">
+              Live TV channels stay dedicated to the Live TV tuner &amp; guide (excluded from Recently
+              Added).
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4">
+          <div className="space-y-1.5">
+            <label htmlFor="m3u-url" className="block text-xs font-medium text-[#94A3B8]">
+              Live TV M3U / M3U8 Tuner Playlist URL
+            </label>
+            <input
+              id="m3u-url"
+              type="url"
+              value={draft.liveTvM3uUrl}
+              onChange={(e) => setDraft({ ...draft, liveTvM3uUrl: e.target.value })}
+              placeholder="https://example.com/channels.m3u8"
+              className="h-10 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-[#F1F5F9]"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="epg-url" className="block text-xs font-medium text-[#94A3B8]">
+              Live TV XMLTV Guide (EPG) URL
+            </label>
+            <input
+              id="epg-url"
+              type="url"
+              value={draft.liveTvEpgUrl}
+              onChange={(e) => setDraft({ ...draft, liveTvEpgUrl: e.target.value })}
+              placeholder="https://example.com/epg.xml"
+              className="h-10 w-full rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 font-mono-data text-xs text-[#F1F5F9]"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E293B] pt-4">
+          <p className="font-mono-data text-xs text-[#94A3B8]">
+            Live TV: {liveTvChannelCount} channels · {liveTvProgramCount} EPG listings
+          </p>
+          <button
+            type="submit"
+            disabled={isSyncingLiveTv}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#2563EB] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#1D4ED8] disabled:opacity-50 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw size={15} className={isSyncingLiveTv ? 'animate-spin' : ''} />
+            {isSyncingLiveTv ? 'Syncing Live TV...' : 'Save & Sync Live TV'}
+          </button>
+        </div>
+      </form>
+
+      {/* Webhooks & Mobile QR Pair / Config Backup */}
+      <SettingsWebhooksAndQrCard onOpenQrBackup={onOpenQrBackup} />
+
+      {/* Watch History Import (Letterboxd / Trakt) & Scrobbling */}
+      <SettingsHistoryAndScrobbleCard
+        activeProfileId={activeProfileId}
+        onImported={onWatchHistoryImported}
+      />
+      </>
+      )}
+
+      {showAppearance && (
+      <>
+      {/* Mobile Bottom Navigation Bar Customizer */}
+      {onChangeMobileNavMiddleTabs && (
+        <section className="space-y-4 rounded-xl border border-[#1E293B] bg-[#111622] p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E293B] pb-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#EC4899]/15 text-[#EC4899]">
+                <Smartphone size={20} />
+              </div>
+              <div>
+                <h2 className="font-display text-base font-semibold text-[#F1F5F9]">
+                  Mobile Bottom Bar Customizer
+                </h2>
+                <p className="text-xs text-[#94A3B8]">
+                  <span className="text-[#F1F5F9]">Home</span> stays pinned on the left and{' '}
+                  <span className="text-[#F1F5F9]">More</span> on the right. Choose 1–3 middle shortcuts (Shorts by default).
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onChangeMobileNavMiddleTabs(['shorts'])}
+              className="rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:border-[#38BDF8] hover:text-white whitespace-nowrap shrink-0"
+            >
+              Reset Default (Shorts)
+            </button>
+          </div>
+
+          <div className="space-y-3">
+            <div className="rounded-lg border border-[#1E293B] bg-[#0A0D14]/80 p-3">
+              <p className="mb-2 text-[11px] font-medium uppercase tracking-wider text-[#94A3B8]">
+                Live Mobile Bar Preview
+              </p>
+              <div className="flex items-center justify-around gap-1 rounded-xl border border-[#1E293B] bg-[#0A0D14] px-2 py-2 text-[11px] font-semibold">
+                <span className="rounded-lg bg-[#2563EB]/20 px-3 py-1.5 text-[#38BDF8]">Home</span>
+                {(mobileNavMiddleTabs.length > 0 ? mobileNavMiddleTabs : (['shorts'] as PillarId[])).map((tabId) => {
+                  const opt = mobileNavOptions.find((o) => o.id === tabId);
+                  return (
+                    <span
+                      key={tabId}
+                      className="rounded-lg border border-[#38BDF8]/40 bg-[#111622] px-3 py-1.5 text-[#F1F5F9]"
+                    >
+                      {opt?.label || tabId}
+                    </span>
+                  );
+                })}
+                <span className="rounded-lg bg-[#111622] px-3 py-1.5 text-[#94A3B8]">More</span>
+              </div>
+            </div>
+
+            <div>
+              <p className="mb-2 text-xs font-medium text-[#94A3B8]">
+                Select 1 to 3 Middle Shortcut(s) ({mobileNavMiddleTabs.length}/3 active)
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {mobileNavOptions.map((opt) => {
+                  const selected = mobileNavMiddleTabs.includes(opt.id);
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        if (selected) {
+                          if (mobileNavMiddleTabs.length <= 1) return;
+                          onChangeMobileNavMiddleTabs(mobileNavMiddleTabs.filter((id) => id !== opt.id));
+                        } else {
+                          const next =
+                            mobileNavMiddleTabs.length >= 3
+                              ? [...mobileNavMiddleTabs.slice(1), opt.id]
+                              : [...mobileNavMiddleTabs, opt.id];
+                          onChangeMobileNavMiddleTabs(next);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        selected
+                          ? 'border-[#38BDF8] bg-[#2563EB]/20 text-white'
+                          : 'border-[#1E293B] bg-[#0A0D14] text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      {selected && <Check size={12} className="text-[#38BDF8]" />}
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* 4. 24/7 Background Service (Survive SSH Close & Reboots) */}
       <section className="space-y-4 rounded-xl border border-[#1E293B] bg-[#111622] p-6">
@@ -1985,14 +2154,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </section>
 
-      {/* 9. Watch History Import (Letterboxd / Trakt) & Scrobbling */}
-      <SettingsHistoryAndScrobbleCard
-        activeProfileId={activeProfileId}
-        onImported={onWatchHistoryImported}
-      />
-
-      {/* 10. Updates (Full Release & Nightly) & Install Instructions */}
-      <UpdateAndInstallCard />
+      </>
+      )}
 
       {/* Interactive Server Folder Browser Modal */}
       {browsingTarget && (

@@ -369,6 +369,8 @@ export interface ServerDirectoryConfig {
     screensaverMinutes?: number;
     tvMode?: boolean;
     notificationsEnabled?: boolean;
+    mobileNavMiddleTabs?: PillarId[];
+    shortsDiscoverEnabled?: boolean;
     audioEqSettings?: AudioEqSettings;
     shortsPreferences?: {
       orderMode?: 'algorithm' | 'random' | 'latest';

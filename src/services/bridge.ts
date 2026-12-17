@@ -1581,17 +1581,14 @@ export async function syncServerYouTubeChannels(channels: YouTubeChannel[]): Pro
   }
 }
 
-export async function searchYouTubeChannels(
-  query: string
-): Promise<YouTubeChannelSearchCandidate[]> {
-  const clean = query.trim();
-  if (!clean) return [];
-  const res = await fetch(`/api/youtube/search-channels?q=${encodeURIComponent(clean)}`);
-  if (!res.ok) {
-    const data = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(data.error || `YouTube channel search failed (${res.status})`);
-  }
-  const data = (await res.json()) as { results?: YouTubeChannelSearchCandidate[] };
+export type YouTubeChannelSearchMatch = YouTubeChannelSearchCandidate;
+
+export async function searchYouTubeChannels(query: string): Promise<YouTubeChannelSearchMatch[]> {
+  const q = query.trim();
+  if (!q) return [];
+  const res = await fetch(`/api/youtube/search?q=${encodeURIComponent(q)}`);
+  if (!res.ok) return [];
+  const data = (await res.json()) as { results?: YouTubeChannelSearchMatch[] };
   return Array.isArray(data.results) ? data.results : [];
 }
 
@@ -1621,3 +1618,18 @@ export async function fetchDiscoveredShorts(options: {
   }
   return data;
 }
+
+export async function fetchDiscoverShorts(
+  platform: 'all' | 'youtube' | 'tiktok' | 'instagram' | 'reddit' = 'all',
+  refresh = false
+) {
+  const platforms = platform === 'all' ? ['youtube', 'tiktok', 'instagram', 'reddit'] : [platform];
+  const res = await fetchDiscoveredShorts({
+    topics: ['TV Show Clips', 'Movie Scenes'],
+    platforms,
+    refresh,
+  });
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+

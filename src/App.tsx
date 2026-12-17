@@ -146,8 +146,7 @@ import { ShortsView } from './components/ShortsView';
 import { CollectionsView } from './components/CollectionsView';
 import { PodcastsView, podcastEpisodeToMediaItem } from './components/PodcastsView';
 import { RemoteGrabView } from './components/RemoteGrabView';
-import { AdminDashboardView } from './components/AdminDashboardView';
-import { SettingsView } from './components/SettingsView';
+import { AdminDashboardView, AdminTab } from './components/AdminDashboardView';
 import { PersistentAudioDock } from './components/PersistentAudioDock';
 import { VideoTheaterModal } from './components/VideoTheaterModal';
 import { VideoMiniPlayer } from './components/VideoMiniPlayer';
@@ -192,6 +191,7 @@ const STORAGE_KEYS = {
   SHORTS_FEEDS: 'omnigrid_shorts_feeds_v1',
   YT_FOLDER_OVERRIDES: 'omnigrid_yt_folder_overrides_v1',
   YT_VIDEO_OVERRIDES: 'omnigrid_yt_video_overrides_v1',
+  MOBILE_NAV_TABS: 'omnigrid_mobile_nav_tabs_v1',
 };
 
 const PUBLIC_RADIO_PRESETS: RadioStation[] = [
@@ -249,13 +249,30 @@ function loadJsonStorage<T>(key: string, fallback: T): T {
 
 export default function App() {
   const [activePillar, setActivePillar] = useState<PillarId>('home');
+  const [adminTab, setAdminTab] = useState<AdminTab>('overview');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [globalQuery, setGlobalQuery] = useState('');
+  const [mobileNavMiddleTabs, setMobileNavMiddleTabs] = useState<PillarId[]>(() => {
+    const saved = loadJsonStorage<PillarId[]>(STORAGE_KEYS.MOBILE_NAV_TABS, ['shorts']);
+    return Array.isArray(saved) && saved.length > 0 ? saved.slice(0, 3) : ['shorts'];
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.MOBILE_NAV_TABS, JSON.stringify(mobileNavMiddleTabs));
+    } catch {
+      // ignore storage failure
+    }
+  }, [mobileNavMiddleTabs]);
 
   const [bridgeSettings, setBridgeSettings] = useState<BridgeSettings>(() => ({
     ...DEFAULT_BRIDGE_SETTINGS,
     ...loadJsonStorage<Partial<BridgeSettings>>(STORAGE_KEYS.BRIDGE, {}),
   }));
+  const bridgeSettingsRef = useRef(bridgeSettings);
+  useEffect(() => {
+    bridgeSettingsRef.current = bridgeSettings;
+  }, [bridgeSettings]);
   const [connectedServer, setConnectedServer] = useState<BridgeVerifyResponse | null>(null);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -313,11 +330,13 @@ export default function App() {
   const [shortsPreferences, setShortsPreferences] = useState<
     NonNullable<ServerDirectoryConfig['clientPreferences']>['shortsPreferences']
   >(() => {
-    const rawOrder = localStorage.getItem('omnigrid_shorts_order_v1');
+    const rawOrder =
+      localStorage.getItem('omnigrid_shorts_order_v2') ||
+      localStorage.getItem('omnigrid_shorts_order_v1');
     const orderMode: 'algorithm' | 'random' | 'latest' =
       rawOrder === 'random' || rawOrder === 'latest' || rawOrder === 'algorithm'
         ? rawOrder
-        : 'algorithm';
+        : 'random';
     const rawRate = Number(localStorage.getItem('omnigrid_shorts_rate_v1') || '1');
     const playbackRate: 0.75 | 1 | 1.5 | 2 =
       rawRate === 0.75 || rawRate === 1.5 || rawRate === 2 ? rawRate : 1;
@@ -411,7 +430,24 @@ export default function App() {
 
   const [audioSession, setAudioSession] = useState<ActiveAudioSession | null>(null);
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
-  const [audioCurrentTime, setAudioCurrentTime] = useState(0);
+  const audioTimeRef = useRef(0);
+  const audioTimeListenersRef = useRef<Set<(sec: number) => void>>(new Set());
+  const lastAudioTimeEmitAtRef = useRef(0);
+  const lastAudiobookProgressSavedAtRef = useRef(0);
+  const getAudioTime = useCallback(() => audioTimeRef.current, []);
+  const subscribeAudioTime = useCallback((listener: (sec: number) => void) => {
+    audioTimeListenersRef.current.add(listener);
+    return () => {
+      audioTimeListenersRef.current.delete(listener);
+    };
+  }, []);
+  const emitAudioTime = useCallback((sec: number, force = false) => {
+    audioTimeRef.current = sec;
+    const now = performance.now();
+    if (!force && now - lastAudioTimeEmitAtRef.current < 240) return;
+    lastAudioTimeEmitAtRef.current = now;
+    audioTimeListenersRef.current.forEach((fn) => fn(sec));
+  }, []);
   const [audioDuration, setAudioDuration] = useState(0);
   const [audioVolume, setAudioVolume] = useState(0.9);
   const [audioMuted, setAudioMuted] = useState(false);
@@ -585,16 +621,56 @@ export default function App() {
     localStorage.setItem(STORAGE_KEYS.TV_MODE, String(tvMode));
   }, [tvMode]);
 
-  useEffect(() => {
-    localStorage.setItem(
-      STORAGE_KEYS.YT_FOLDER_OVERRIDES,
-      JSON.stringify(ytFolderChannelOverrides)
-    );
-  }, [ytFolderChannelOverrides]);
+  const pendingStorageWritesRef = useRef<Map<string, () => string>>(new Map());
+  const storageFlushTimersRef = useRef<Map<string, number>>(new Map());
+
+  const scheduleStorageJsonWrite = useCallback((key: string, value: unknown, delayMs = 700) => {
+    pendingStorageWritesRef.current.set(key, () => JSON.stringify(value));
+    const prevTimer = storageFlushTimersRef.current.get(key);
+    if (prevTimer) window.clearTimeout(prevTimer);
+    const timer = window.setTimeout(() => {
+      storageFlushTimersRef.current.delete(key);
+      const serialize = pendingStorageWritesRef.current.get(key);
+      pendingStorageWritesRef.current.delete(key);
+      if (!serialize) return;
+      try {
+        localStorage.setItem(key, serialize());
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, delayMs);
+    storageFlushTimersRef.current.set(key, timer);
+  }, []);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.YT_VIDEO_OVERRIDES, JSON.stringify(ytVideoChannelOverrides));
-  }, [ytVideoChannelOverrides]);
+    const flushPendingWrites = () => {
+      storageFlushTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+      storageFlushTimersRef.current.clear();
+      pendingStorageWritesRef.current.forEach((serialize, key) => {
+        try {
+          localStorage.setItem(key, serialize());
+        } catch {
+          // Ignore
+        }
+      });
+      pendingStorageWritesRef.current.clear();
+    };
+    window.addEventListener('pagehide', flushPendingWrites);
+    window.addEventListener('beforeunload', flushPendingWrites);
+    return () => {
+      window.removeEventListener('pagehide', flushPendingWrites);
+      window.removeEventListener('beforeunload', flushPendingWrites);
+      flushPendingWrites();
+    };
+  }, []);
+
+  useEffect(() => {
+    scheduleStorageJsonWrite(STORAGE_KEYS.YT_FOLDER_OVERRIDES, ytFolderChannelOverrides, 500);
+  }, [ytFolderChannelOverrides, scheduleStorageJsonWrite]);
+
+  useEffect(() => {
+    scheduleStorageJsonWrite(STORAGE_KEYS.YT_VIDEO_OVERRIDES, ytVideoChannelOverrides, 500);
+  }, [ytVideoChannelOverrides, scheduleStorageJsonWrite]);
 
   // Ambient Idle Screensaver timer
   useEffect(() => {
@@ -615,51 +691,51 @@ export default function App() {
     };
   }, [screensaverMinutes, activeVideo]);
 
-  // Save settings, progress, custom stations, YouTube & Live TV cache
+  // Save settings, progress, custom stations, YouTube & Live TV cache (debounced to keep main thread responsive)
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.BRIDGE, JSON.stringify(bridgeSettings));
-  }, [bridgeSettings]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.BRIDGE, bridgeSettings, 400);
+  }, [bridgeSettings, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.PROGRESS, JSON.stringify(progressMap));
-  }, [progressMap]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.PROGRESS, progressMap, 900);
+  }, [progressMap, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.READING, JSON.stringify(readingProgressMap));
-  }, [readingProgressMap]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.READING, readingProgressMap, 900);
+  }, [readingProgressMap, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.CUSTOM_RADIO, JSON.stringify(customStations));
-  }, [customStations]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.CUSTOM_RADIO, customStations, 600);
+  }, [customStations, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.HIDDEN_RADIO, JSON.stringify(hiddenRadioIds));
-  }, [hiddenRadioIds]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.HIDDEN_RADIO, hiddenRadioIds, 600);
+  }, [hiddenRadioIds, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.RADIO_LOGOS, JSON.stringify(radioLogoOverrides));
-  }, [radioLogoOverrides]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.RADIO_LOGOS, radioLogoOverrides, 600);
+  }, [radioLogoOverrides, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.YOUTUBE_CHANNELS, JSON.stringify(youtubeChannels));
-  }, [youtubeChannels]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.YOUTUBE_CHANNELS, youtubeChannels, 900);
+  }, [youtubeChannels, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.SHORTS_FEEDS, JSON.stringify(shortsCreatorFeeds));
+    scheduleStorageJsonWrite(STORAGE_KEYS.SHORTS_FEEDS, shortsCreatorFeeds, 700);
     if (!shortsFeedsHydratedRef.current) return;
     const t = window.setTimeout(() => {
       void syncServerShortsFeeds(shortsCreatorFeeds);
     }, 500);
     return () => window.clearTimeout(t);
-  }, [shortsCreatorFeeds]);
+  }, [shortsCreatorFeeds, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.LIVE_TV_CHANNELS, JSON.stringify(liveTvChannels));
-  }, [liveTvChannels]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.LIVE_TV_CHANNELS, liveTvChannels, 900);
+  }, [liveTvChannels, scheduleStorageJsonWrite]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.LIVE_TV_PROGRAMS, JSON.stringify(liveTvPrograms));
-  }, [liveTvPrograms]);
+    scheduleStorageJsonWrite(STORAGE_KEYS.LIVE_TV_PROGRAMS, liveTvPrograms, 1000);
+  }, [liveTvPrograms, scheduleStorageJsonWrite]);
 
   // Restore saved browser-loaded local media + cached catalogs immediately across restarts
   useEffect(() => {
@@ -931,6 +1007,9 @@ export default function App() {
             setScreensaverMinutes(cp.screensaverMinutes);
           }
           if (typeof cp.tvMode === 'boolean') setTvMode(cp.tvMode);
+          if (Array.isArray(cp.mobileNavMiddleTabs) && cp.mobileNavMiddleTabs.length > 0) {
+            setMobileNavMiddleTabs(cp.mobileNavMiddleTabs.slice(0, 3));
+          }
           if (typeof cp.notificationsEnabled === 'boolean') {
             hydrateNotificationsEnabled(cp.notificationsEnabled);
           }
@@ -1140,13 +1219,11 @@ export default function App() {
 
   // Periodic automatic library + Live TV + followed channels/feeds + bridge rescan every 15-20 minutes (respecting autoWatchConfig)
   const syncAllRef = useRef(syncAllCatalogs);
-  const bridgeSettingsRef = useRef(bridgeSettings);
   const youtubeChannelsRef = useRef(youtubeChannels);
   const shortsFeedsRef = useRef(shortsCreatorFeeds);
   useEffect(() => {
     syncAllRef.current = syncAllCatalogs;
-    bridgeSettingsRef.current = bridgeSettings;
-  }, [syncAllCatalogs, bridgeSettings]);
+  }, [syncAllCatalogs]);
   useEffect(() => {
     youtubeChannelsRef.current = youtubeChannels;
   }, [youtubeChannels]);
@@ -1289,6 +1366,7 @@ export default function App() {
           hoverPreviews,
           screensaverMinutes,
           tvMode,
+          mobileNavMiddleTabs,
           notificationsEnabled,
           audioEqSettings: audioDsp.eqSettings,
           shortsPreferences,
@@ -1309,6 +1387,7 @@ export default function App() {
     hoverPreviews,
     screensaverMinutes,
     tvMode,
+    mobileNavMiddleTabs,
     notificationsEnabled,
     audioDsp.eqSettings,
     shortsPreferences,
@@ -1763,6 +1842,42 @@ export default function App() {
       return next;
     });
   }, []);
+
+  const handleReplaceYouTubeChannel = useCallback(
+    (oldChannelId: string, newChannel: YouTubeChannel) => {
+      setYoutubeChannels((prev) => {
+        const prevCh = prev.find((c) => c.channelId === oldChannelId);
+        const existingTarget = prev.find((c) => c.channelId === newChannel.channelId);
+        const merged: YouTubeChannel = {
+          ...newChannel,
+          isFavorite: prevCh?.isFavorite ?? existingTarget?.isFavorite ?? newChannel.isFavorite ?? false,
+          isFollowing: prevCh?.isFollowing ?? existingTarget?.isFollowing ?? newChannel.isFollowing ?? true,
+          autoGrab: prevCh?.autoGrab ?? existingTarget?.autoGrab ?? newChannel.autoGrab ?? false,
+        };
+        const next = [
+          merged,
+          ...prev.filter((c) => c.channelId !== oldChannelId && c.channelId !== newChannel.channelId),
+        ];
+        void syncServerYouTubeChannels(next);
+        return next;
+      });
+      setYtFolderChannelOverrides((prev) => {
+        const next = { ...prev };
+        for (const [k, v] of Object.entries(next)) {
+          if (v === oldChannelId) next[k] = newChannel.channelId;
+        }
+        return next;
+      });
+      setYtVideoChannelOverrides((prev) => {
+        const next = { ...prev };
+        for (const [k, v] of Object.entries(next)) {
+          if (v === oldChannelId) next[k] = newChannel.channelId;
+        }
+        return next;
+      });
+    },
+    []
+  );
 
   const handleRefreshYouTubeChannel = useCallback(async (channel: YouTubeChannel) => {
     try {
@@ -2226,7 +2341,7 @@ export default function App() {
         mode: 'radio',
         station,
       });
-      setAudioCurrentTime(0);
+      emitAudioTime(0, true);
       setAudioDuration(0);
 
       const idleEl = activeDeckRef.current === 'A' ? deckBRef.current : deckARef.current;
@@ -2444,8 +2559,8 @@ export default function App() {
     const el = audioRef.current;
     if (!el) return;
     el.currentTime = Math.max(0, timeSec);
-    setAudioCurrentTime(el.currentTime);
-  }, []);
+    emitAudioTime(el.currentTime, true);
+  }, [emitAudioTime]);
 
   const handleSkipDelta = useCallback((deltaSec: number) => {
     const el = audioRef.current;
@@ -2576,7 +2691,7 @@ export default function App() {
         nowPlayingTitle:
           activeVideo?.title || audioSession?.station?.name || audioSession?.item?.title || undefined,
         nowPlayingKind: activeVideo ? 'video' : audioSession?.mode || undefined,
-        positionSec: Math.round(audioCurrentTime),
+        positionSec: Math.round(audioTimeRef.current),
         paused: !(activeVideo || isAudioPlaying),
         volume: audioMuted ? 0 : audioVolume,
       });
@@ -2812,8 +2927,7 @@ export default function App() {
     { id: 'home', label: 'Home', icon: <Home size={18} />, accent: '#2563EB' },
     ...builtInMediaNavItems.filter((item) => isBuiltInLibVisible(item.id)),
     ...customNavItems,
-    { id: 'admin', label: 'Admin Dashboard', icon: <Shield size={18} />, accent: '#10B981' },
-    { id: 'settings', label: 'Settings', icon: <Settings size={18} />, accent: '#94A3B8' },
+    { id: 'admin', label: 'Dashboard & Settings', icon: <Shield size={18} />, accent: '#10B981' },
   ];
 
   const activeCustomLibrary = activePillar.startsWith('custom:')
@@ -2827,14 +2941,25 @@ export default function App() {
 
   const getAudioElement = useCallback(() => audioRef.current, []);
 
-  const navigateToPillar = useCallback((pillar: PillarId) => {
-    if (pillar === 'radio') {
-      setActivePillar('music');
-      setRequestedMusicTab('radio');
-    } else {
-      setActivePillar(pillar);
-    }
+  const openAdminSettings = useCallback((tab: AdminTab = 'libraries') => {
+    setAdminTab(tab);
+    setActivePillar('admin');
+    setMobileNavOpen(false);
   }, []);
+
+  const navigateToPillar = useCallback(
+    (pillar: PillarId) => {
+      if (pillar === 'radio') {
+        setActivePillar('music');
+        setRequestedMusicTab('radio');
+      } else if (pillar === 'settings') {
+        openAdminSettings('libraries');
+      } else {
+        setActivePillar(pillar);
+      }
+    },
+    [openAdminSettings]
+  );
 
   const progressList = useMemo(() => Object.values(progressMap), [progressMap]);
 
@@ -3137,13 +3262,35 @@ export default function App() {
             if (activeDeckRef.current !== deckId) return;
             setIsAudioPlaying(false);
             updateMediaSessionPlaybackState('paused');
+            const el = audioRef.current;
+            if (
+              el &&
+              audioSession?.mode === 'audiobook' &&
+              audioSession.item &&
+              Number.isFinite(el.duration) &&
+              el.duration > 0
+            ) {
+              lastAudiobookProgressSavedAtRef.current = Date.now();
+              handleSaveProgress({
+                itemId: audioSession.item.id,
+                kind: 'audiobook',
+                title: audioSession.item.title,
+                subtitle: audioSession.item.artist || 'Audiobook',
+                artworkUrl: audioSession.item.artworkUrl,
+                positionSec: el.currentTime,
+                durationSec: el.duration,
+                updatedAt: Date.now(),
+              });
+            }
           }}
           onTimeUpdate={(e) => {
             if (activeDeckRef.current !== deckId) return;
             const el = e.currentTarget;
-            setAudioCurrentTime(el.currentTime);
+            emitAudioTime(el.currentTime);
             if (Number.isFinite(el.duration) && el.duration > 0) {
-              setAudioDuration(el.duration);
+              if (Math.abs(audioDuration - el.duration) > 0.5) {
+                setAudioDuration(el.duration);
+              }
               if (audioSession?.mode !== 'radio') {
                 updateMediaSessionPosition(el.duration, el.currentTime, el.playbackRate);
               }
@@ -3174,16 +3321,20 @@ export default function App() {
               Number.isFinite(el.duration) &&
               el.duration > 0
             ) {
-              handleSaveProgress({
-                itemId: audioSession.item.id,
-                kind: 'audiobook',
-                title: audioSession.item.title,
-                subtitle: audioSession.item.artist || 'Audiobook',
-                artworkUrl: audioSession.item.artworkUrl,
-                positionSec: el.currentTime,
-                durationSec: el.duration,
-                updatedAt: Date.now(),
-              });
+              const nowMs = Date.now();
+              if (nowMs - lastAudiobookProgressSavedAtRef.current >= 3000) {
+                lastAudiobookProgressSavedAtRef.current = nowMs;
+                handleSaveProgress({
+                  itemId: audioSession.item.id,
+                  kind: 'audiobook',
+                  title: audioSession.item.title,
+                  subtitle: audioSession.item.artist || 'Audiobook',
+                  artworkUrl: audioSession.item.artworkUrl,
+                  positionSec: el.currentTime,
+                  durationSec: el.duration,
+                  updatedAt: nowMs,
+                });
+              }
             }
           }}
           onEnded={() => {
@@ -3318,10 +3469,7 @@ export default function App() {
           {hiddenBuiltInCount > 0 && (
             <button
               type="button"
-              onClick={() => {
-                setActivePillar('settings');
-                setMobileNavOpen(false);
-              }}
+              onClick={() => openAdminSettings('libraries')}
               className="mt-2 flex w-full items-center justify-between rounded-lg border border-dashed border-[#1E293B] px-3 py-2 text-[11px] text-[#64748B] hover:border-[#334155] hover:text-[#94A3B8]"
             >
               <span>{hiddenBuiltInCount} empty hidden</span>
@@ -3411,14 +3559,19 @@ export default function App() {
           </div>
         </div>
 
-        {/* Bottom Connection & Library Summary */}
-        <div className="border-t border-[#1E293B] p-4">
+        {/* Bottom Connection & Library Summary + Mobile Bottom Bar Shortcut */}
+        <div className="space-y-2 border-t border-[#1E293B] p-4">
           <button
             type="button"
-            onClick={() => {
-              setActivePillar('settings');
-              setMobileNavOpen(false);
-            }}
+            onClick={() => openAdminSettings('appearance')}
+            className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-3 py-2 text-xs font-medium text-[#38BDF8] hover:border-[#38BDF8] lg:hidden"
+          >
+            <Settings size={13} />
+            Customize Bottom Bar
+          </button>
+          <button
+            type="button"
+            onClick={() => openAdminSettings('integrations')}
             className="w-full rounded-lg border border-[#1E293B] bg-[#111622] p-3 text-left transition-colors hover:border-[#2563EB]/60"
           >
             <p className="truncate text-xs font-medium text-[#F1F5F9]">
@@ -3433,7 +3586,7 @@ export default function App() {
                 ? bridgeSettings.serverUrl
                 : serverTotalCount > 0
                 ? `${serverPlatform === 'win32' ? 'Windows' : 'Linux'} Media Server`
-                : 'Set folders in Settings'}
+                : 'Open Dashboard Settings'}
             </p>
           </button>
         </div>
@@ -3802,7 +3955,7 @@ export default function App() {
               onToggleWatched={handleToggleWatchedItem}
               onMarkManyWatched={handleSetManyWatched}
               onOpenLocalFiles={() => fileInputRef.current?.click()}
-              onGoToSettings={() => setActivePillar('settings')}
+              onGoToSettings={() => openAdminSettings('libraries')}
               onRefreshMetadata={handleRefreshAllMetadata}
             />
           )}
@@ -3826,7 +3979,7 @@ export default function App() {
               onSetPrograms={setLiveTvPrograms}
               onToggleReminder={toggleReminder}
               onUpdateBridgeSettings={setBridgeSettings}
-              onGoToSettings={() => setActivePillar('settings')}
+              onGoToSettings={() => openAdminSettings('integrations')}
               onOpenMultiView={() => setShowMultiViewModal(true)}
               onOpenCalendar={() => setShowCalendarModal(true)}
             />
@@ -3846,9 +3999,10 @@ export default function App() {
               connectedServer={connectedServer}
               onAddChannel={handleAddYouTubeChannel}
               onUpdateChannel={handleUpdateYouTubeChannel}
+              onReplaceChannel={handleReplaceYouTubeChannel}
               onRemoveChannel={handleRemoveYouTubeChannel}
               onRefreshChannel={handleRefreshYouTubeChannel}
-              onGoToSettings={() => setActivePillar('settings')}
+              onGoToSettings={() => openAdminSettings('libraries')}
               onOpenLocalVideos={() => fileInputRef.current?.click()}
               onPlayDownloadedVideo={(item) => setDetailMediaItem(item)}
               onRefreshCatalog={() => syncAllCatalogs(bridgeSettings)}
@@ -3929,7 +4083,7 @@ export default function App() {
               }}
               onRefresh={() => syncAllCatalogs(bridgeSettings)}
               onOrganizeToGallery={handleOrganizeShortsToGallery}
-              onGoToSettings={() => setActivePillar('settings')}
+              onGoToSettings={() => openAdminSettings('libraries')}
               onOpenLocalFiles={() => fileInputRef.current?.click()}
             />
           )}
@@ -4073,19 +4227,86 @@ export default function App() {
               connectedServer={connectedServer}
               initialUrl={pendingGrabUrl}
               onClearInitialUrl={() => setPendingGrabUrl('')}
-              onGoToSettings={() => setActivePillar('settings')}
+              onGoToSettings={() => openAdminSettings('integrations')}
               onRefreshCatalog={() => syncBridge(bridgeSettings)}
             />
           )}
 
-          {activePillar === 'admin' && (
+          {(activePillar === 'admin' || activePillar === 'settings') && (
             <AdminDashboardView
+              activeTab={activePillar === 'settings' && adminTab === 'overview' ? 'libraries' : adminTab}
+              onTabChange={setAdminTab}
               onServerCatalogUpdated={(updatedCatalog) => setServerCatalog(updatedCatalog)}
               onRescanAll={() => syncAllCatalogs(bridgeSettings)}
               onTranscodingSaved={(tc) => setTranscodingConfig(tc)}
               onSendToGrabber={(q) => {
                 setPendingGrabUrl(q);
                 setActivePillar('grab');
+              }}
+              settingsProps={{
+                settings: bridgeSettings,
+                serverConfig,
+                serverConfigLoaded,
+                serverPlatform,
+                serverConfigPath,
+                serverCatalogCounts: serverCatalog?.counts,
+                serverCatalogErrors: serverCatalog?.errors,
+                serverCustomCounts: serverCatalog?.customCounts,
+                libraryItemCounts,
+                connectedServer,
+                connectionError,
+                isConnecting: isSyncing,
+                isSavingServerConfig,
+                isSavingMediaSnapshot,
+                serverSaveMessage,
+                isSyncingLiveTv,
+                localItemCount: localItems.length,
+                liveTvChannelCount: liveTvChannels.length,
+                liveTvProgramCount: liveTvPrograms.length,
+                notificationsEnabled,
+                notificationPermission: permissionState,
+                onToggleNotifications: toggleNotifications,
+                onTestNotification: () =>
+                  addNotification({
+                    title: 'OmniGrid Test Notification',
+                    body: 'Push alerts and in-app notifications are active on this device.',
+                    kind: 'system',
+                    targetPillar: 'admin',
+                  }),
+                onOpenQrBackup: () => setShowQrBackup(true),
+                onSaveServerConfig: handleSaveServerConfig,
+                onSaveMediaSnapshot: handleSaveExistingMedia,
+                onSaveBridgeOnly: handleSaveBridgeOnly,
+                onSaveAndTest: handleSaveAndTestSettings,
+                onSaveSourcesAndLiveTv: handleSaveSourcesAndLiveTv,
+                onOpenLocalFiles: () => fileInputRef.current?.click(),
+                onClearLocalFiles: () => {
+                  setLocalItems([]);
+                  clearSavedLocalItemsDb().catch(() => {});
+                },
+                activeProfileId: activeProfile.id,
+                themePreset,
+                uiDensity,
+                tvMode,
+                biasLighting,
+                hoverPreviews,
+                screensaverMinutes,
+                onThemePresetChange: setThemePreset,
+                onUiDensityChange: setUiDensity,
+                onToggleTvMode: setTvMode,
+                onToggleBiasLighting: setBiasLighting,
+                onToggleHoverPreviews: setHoverPreviews,
+                onScreensaverMinutesChange: setScreensaverMinutes,
+                onWatchHistoryImported: () => {
+                  fetchProfileState(activeProfile.id)
+                    .then((st) => setProgressMap(st.progressMap || {}))
+                    .catch(() => {});
+                },
+                onAutoWatchUpdated: (cfg) => setAutoWatchConfig(cfg),
+                onRescanNow: () => syncAllCatalogs(bridgeSettings, true),
+                mobileNavMiddleTabs,
+                onChangeMobileNavMiddleTabs: (next) =>
+                  setMobileNavMiddleTabs(next.length > 0 ? next.slice(0, 3) : ['shorts']),
               }}
             />
           )}
@@ -4112,7 +4333,7 @@ export default function App() {
                   onToggleWatched={handleToggleWatchedItem}
                   onMarkManyWatched={handleSetManyWatched}
                   onOpenLocalFiles={() => fileInputRef.current?.click()}
-                  onGoToSettings={() => setActivePillar('settings')}
+                  onGoToSettings={() => openAdminSettings('libraries')}
                   onRefreshMetadata={handleRefreshAllMetadata}
                 />
               )}
@@ -4166,9 +4387,10 @@ export default function App() {
                   connectedServer={connectedServer}
                   onAddChannel={handleAddYouTubeChannel}
                   onUpdateChannel={handleUpdateYouTubeChannel}
+                  onReplaceChannel={handleReplaceYouTubeChannel}
                   onRemoveChannel={handleRemoveYouTubeChannel}
                   onRefreshChannel={handleRefreshYouTubeChannel}
-                  onGoToSettings={() => setActivePillar('settings')}
+                  onGoToSettings={() => openAdminSettings('libraries')}
                   onOpenLocalVideos={() => fileInputRef.current?.click()}
                   onPlayDownloadedVideo={(item) => setDetailMediaItem(item)}
                   onRefreshCatalog={() => syncAllCatalogs(bridgeSettings)}
@@ -4246,7 +4468,7 @@ export default function App() {
                     setActiveVideo(item);
                   }}
                   onRefresh={() => syncAllCatalogs(bridgeSettings)}
-                  onGoToSettings={() => setActivePillar('settings')}
+                  onGoToSettings={() => openAdminSettings('libraries')}
                   onOpenLocalFiles={() => fileInputRef.current?.click()}
                 />
               )}
@@ -4292,72 +4514,6 @@ export default function App() {
                 />
               )}
             </>
-          )}
-
-          {activePillar === 'settings' && (
-            <SettingsView
-              settings={bridgeSettings}
-              serverConfig={serverConfig}
-              serverConfigLoaded={serverConfigLoaded}
-              serverPlatform={serverPlatform}
-              serverConfigPath={serverConfigPath}
-              serverCatalogCounts={serverCatalog?.counts}
-              serverCatalogErrors={serverCatalog?.errors}
-              serverCustomCounts={serverCatalog?.customCounts}
-              libraryItemCounts={libraryItemCounts}
-              connectedServer={connectedServer}
-              connectionError={connectionError}
-              isConnecting={isSyncing}
-              isSavingServerConfig={isSavingServerConfig}
-              isSavingMediaSnapshot={isSavingMediaSnapshot}
-              serverSaveMessage={serverSaveMessage}
-              isSyncingLiveTv={isSyncingLiveTv}
-              localItemCount={localItems.length}
-              liveTvChannelCount={liveTvChannels.length}
-              liveTvProgramCount={liveTvPrograms.length}
-              notificationsEnabled={notificationsEnabled}
-              notificationPermission={permissionState}
-              onToggleNotifications={toggleNotifications}
-              onTestNotification={() =>
-                addNotification({
-                  title: 'OmniGrid Test Notification',
-                  body: 'Push alerts and in-app notifications are active on this device.',
-                  kind: 'system',
-                  targetPillar: 'settings',
-                })
-              }
-              onOpenQrBackup={() => setShowQrBackup(true)}
-              onSaveServerConfig={handleSaveServerConfig}
-              onSaveMediaSnapshot={handleSaveExistingMedia}
-              onSaveBridgeOnly={handleSaveBridgeOnly}
-              onSaveAndTest={handleSaveAndTestSettings}
-              onSaveSourcesAndLiveTv={handleSaveSourcesAndLiveTv}
-              onOpenLocalFiles={() => fileInputRef.current?.click()}
-              onClearLocalFiles={() => {
-                setLocalItems([]);
-                clearSavedLocalItemsDb().catch(() => {});
-              }}
-              activeProfileId={activeProfile.id}
-              themePreset={themePreset}
-              uiDensity={uiDensity}
-              tvMode={tvMode}
-              biasLighting={biasLighting}
-              hoverPreviews={hoverPreviews}
-              screensaverMinutes={screensaverMinutes}
-              onThemePresetChange={setThemePreset}
-              onUiDensityChange={setUiDensity}
-              onToggleTvMode={setTvMode}
-              onToggleBiasLighting={setBiasLighting}
-              onToggleHoverPreviews={setHoverPreviews}
-              onScreensaverMinutesChange={setScreensaverMinutes}
-              onWatchHistoryImported={() => {
-                fetchProfileState(activeProfile.id)
-                  .then((st) => setProgressMap(st.progressMap || {}))
-                  .catch(() => {});
-              }}
-              onAutoWatchUpdated={(cfg) => setAutoWatchConfig(cfg)}
-              onRescanNow={() => syncAllCatalogs(bridgeSettings, true)}
-            />
           )}
         </main>
       </div>
@@ -4593,7 +4749,8 @@ export default function App() {
         session={audioSession}
         fallbackArtworkUrl={activeAudioFallbackArtwork}
         isPlaying={isAudioPlaying}
-        currentTime={audioCurrentTime}
+        getAudioTime={getAudioTime}
+        subscribeAudioTime={subscribeAudioTime}
         duration={audioDuration}
         volume={audioVolume}
         muted={audioMuted}
@@ -4647,7 +4804,8 @@ export default function App() {
         nowPlaying={radioNowPlaying}
         fallbackArtworkUrl={activeAudioFallbackArtwork}
         isPlaying={isAudioPlaying}
-        currentTime={audioCurrentTime}
+        getAudioTime={getAudioTime}
+        subscribeAudioTime={subscribeAudioTime}
         duration={audioDuration}
         volume={audioVolume}
         muted={audioMuted}
@@ -4706,29 +4864,34 @@ export default function App() {
         }}
       />
 
-      {/* Thumb-Friendly Mobile Bottom Tab Bar */}
+      {/* Thumb-Friendly Customizable Mobile Bottom Tab Bar (Home left · Custom middle [Shorts default] · More right) */}
       <nav
         aria-label="Mobile Quick Navigation"
         className="fixed inset-x-0 bottom-0 z-40 flex min-h-[60px] h-[calc(3.75rem+env(safe-area-inset-bottom,0px))] items-center justify-around border-t border-[#1E293B] bg-[#07090F]/95 px-2 pb-safe backdrop-blur-xl lg:hidden"
       >
         {(() => {
-          const baseMobileCandidates: Array<{
-            id: PillarId;
-            label: string;
-            icon: React.ReactNode;
-            accent: string;
-          }> = [
-            { id: 'movies', label: 'Movies', icon: <Film size={19} />, accent: '#2563EB' },
-            { id: 'tv', label: 'TV Shows', icon: <Tv size={19} />, accent: '#3B82F6' },
-            { id: 'youtube', label: 'YouTube', icon: <Youtube size={19} />, accent: '#EF4444' },
-            { id: 'shorts', label: 'Shorts', icon: <Smartphone size={19} />, accent: '#EC4899' },
-            { id: 'music', label: 'Music', icon: <Music2 size={19} />, accent: '#06B6D4' },
-          ];
-          const mobileCandidates = baseMobileCandidates.filter((tab) => isBuiltInLibVisible(tab.id));
-          const tabs = [
-            { id: 'home' as PillarId, label: 'Home', icon: <Home size={19} />, accent: '#2563EB' },
-            ...mobileCandidates.slice(0, 3),
-          ];
+          const allMobileCandidates: Record<
+            string,
+            { id: PillarId; label: string; icon: React.ReactNode; accent: string }
+          > = {
+            home: { id: 'home', label: 'Home', icon: <Home size={19} />, accent: '#2563EB' },
+            shorts: { id: 'shorts', label: 'Shorts', icon: <Smartphone size={19} />, accent: '#EC4899' },
+            movies: { id: 'movies', label: 'Movies', icon: <Film size={19} />, accent: '#2563EB' },
+            tv: { id: 'tv', label: 'TV Shows', icon: <Tv size={19} />, accent: '#3B82F6' },
+            livetv: { id: 'livetv', label: 'Live TV', icon: <Cast size={19} />, accent: '#38BDF8' },
+            youtube: { id: 'youtube', label: 'YouTube', icon: <Youtube size={19} />, accent: '#EF4444' },
+            music: { id: 'music', label: 'Music', icon: <Music2 size={19} />, accent: '#06B6D4' },
+            podcasts: { id: 'podcasts', label: 'Podcasts', icon: <Podcast size={19} />, accent: '#06B6D4' },
+            comics: { id: 'comics', label: 'Comics', icon: <Layers size={19} />, accent: '#A855F7' },
+            books: { id: 'books', label: 'Books', icon: <BookOpen size={19} />, accent: '#8B5CF6' },
+            collections: { id: 'collections', label: 'Collections', icon: <FolderHeart size={19} />, accent: '#EC4899' },
+            grab: { id: 'grab', label: 'Remote Grab', icon: <DownloadCloud size={19} />, accent: '#2563EB' },
+            admin: { id: 'admin', label: 'Dashboard', icon: <Shield size={19} />, accent: '#10B981' },
+          };
+          const chosenMiddle = (mobileNavMiddleTabs.length > 0 ? mobileNavMiddleTabs : (['shorts'] as PillarId[]))
+            .slice(0, 3)
+            .map((id) => allMobileCandidates[id] || allMobileCandidates.shorts);
+          const tabs = [allMobileCandidates.home, ...chosenMiddle];
           return tabs.map((tabItem) => {
             const isActive = activePillar === tabItem.id;
             return (
@@ -4743,7 +4906,7 @@ export default function App() {
                 style={{ color: isActive ? tabItem.accent : '#94A3B8' }}
               >
                 {tabItem.icon}
-                <span>{tabItem.label}</span>
+                <span className="truncate max-w-full px-1">{tabItem.label}</span>
               </button>
             );
           });

@@ -31,6 +31,7 @@ import {
   Search,
   Settings,
   Shuffle,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
   Trash2,
@@ -119,7 +120,7 @@ type ShortsSourceFilter = 'all' | 'discover' | 'online' | 'local' | 'liked';
 
 const LIKED_SHORTS_KEY = 'omnigrid_liked_shorts_v1';
 const VIEWED_SHORTS_KEY = 'omnigrid_viewed_shorts_v1';
-const SHORTS_ORDER_KEY = 'omnigrid_shorts_order_v1';
+const SHORTS_ORDER_KEY = 'omnigrid_shorts_order_v2';
 const DISCOVER_TOPICS_KEY = 'omnigrid_shorts_discover_topics_v1';
 const DISCOVER_ENABLED_KEY = 'omnigrid_shorts_discover_enabled_v1';
 
@@ -170,7 +171,7 @@ type UnifiedShortEntry =
       topic?: string;
     };
 
-export const ShortsView: React.FC<ShortsViewProps> = ({
+export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
   items,
   hasGalleryDir,
   youtubeShortsCount = 0,
@@ -204,6 +205,8 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
   const [activeTab, setActiveTab] = useState<ShortsSectionTab>('shorts');
   const [shortsLayout, setShortsLayout] = useState<'feed' | 'grid'>('feed');
+  const [gridVisibleCount, setGridVisibleCount] = useState(60);
+  const [photosVisibleCount, setPhotosVisibleCount] = useState(80);
   const [aspectFilter, setAspectFilter] = useState<'all' | 'portrait' | 'landscape'>('all');
   const [sourceFilter, setSourceFilter] = useState<ShortsSourceFilter>('all');
   const [shortsSearch, setShortsSearch] = useState('');
@@ -211,6 +214,11 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     'all' | 'youtube' | 'tiktok' | 'instagram' | 'reddit' | 'vimeo' | 'rss' | 'local'
   >('all');
   const [creatorFilterKey, setCreatorFilterKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    setGridVisibleCount(60);
+    setPhotosVisibleCount(80);
+  }, [shortsSearch, platformFilter, sourceFilter, aspectFilter, creatorFilterKey, activeTab]);
   const [likedIds, setLikedIds] = useState<string[]>(() => {
     if (Array.isArray(shortsPreferences?.likedIds)) return shortsPreferences.likedIds;
     try {
@@ -223,19 +231,19 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
   const [directUrlInput, setDirectUrlInput] = useState('');
   const [directUrlError, setDirectUrlError] = useState<string | null>(null);
-  const [grabNotice, setGrabNotice] = useState<string | null>(null);
   const [feedNotice, setFeedNotice] = useState<string | null>(null);
+  const [grabNotice, setGrabNotice] = useState<string | null>(null);
   const [grabbingIdMap, setGrabbingIdMap] = useState<Record<string, boolean>>({});
 
   const [specsMap, setSpecsMap] = useState<Record<string, MediaGallerySpecs>>({});
   const [inspectSpecsItem, setInspectSpecsItem] = useState<MediaItem | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
 
-  // Vertical Snap Player state (default muted=true + autoAdvance=true so clips play and advance automatically across platforms)
+  // Vertical Snap Player state (always start muted=true on page load so browsers never block autoplay; unmuting persists for the session)
   const [activeIndex, setActiveIndex] = useState(0);
-  const [muted, setMuted] = useState<boolean>(() =>
-    typeof shortsPreferences?.muted === 'boolean' ? shortsPreferences.muted : true
-  );
+  const [muted, setMuted] = useState<boolean>(true);
+  const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
+  const scrollRafRef = useRef<number | null>(null);
   const [pausedByTap, setPausedByTap] = useState(false);
   const [autoAdvance, setAutoAdvance] = useState<boolean>(() =>
     typeof shortsPreferences?.autoAdvance === 'boolean' ? shortsPreferences.autoAdvance : true
@@ -258,7 +266,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     } catch {
       // ignore storage read
     }
-    return 'algorithm';
+    return 'random';
   });
   const [feedSeed, setFeedSeed] = useState<number>(() => (Date.now() ^ 0x9e3779b9) >>> 0);
   const [viewedAtMap, setViewedAtMap] = useState<Record<string, number>>(() => {
@@ -513,10 +521,12 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     void loadDiscoveredShorts(false);
   }, [loadDiscoveredShorts]);
 
-  // Reset tap-pause when entering Shorts swipe mode so playback starts immediately
+  // Reset tap-pause and close mobile filter sheet when entering Shorts swipe mode so playback starts fullscreen immediately
   useEffect(() => {
     if (activeTab === 'shorts' && shortsLayout === 'feed') {
       setPausedByTap(false);
+    } else {
+      setMobileControlsOpen(false);
     }
   }, [activeTab, shortsLayout]);
 
@@ -777,7 +787,9 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
         const ytId =
           extractYouTubeVideoId(s.url) ||
-          (/^[A-Za-z0-9_-]{11}$/.test(s.videoId) && inferredPlatform === 'youtube' ? s.videoId : null);
+          (/^[A-Za-z0-9_-]{11}$/.test(s.videoId) && inferredPlatform === 'youtube'
+            ? s.videoId
+            : null);
 
         subOnlineCount += 1;
         entries.push({
@@ -829,8 +841,8 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         short: d,
         ytId,
         creator: {
-          name: d.creatorName,
-          handle: d.creatorHandle,
+          name: d.creatorName || 'Online Discovery',
+          handle: d.creatorHandle || '@discover',
           platform: dPlatform,
           channelId: d.creatorChannelId,
           youtubeQuery: d.creatorChannelId || d.creatorHandle,
@@ -894,7 +906,6 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
         return sp ? sp.aspectCategory === 'landscape' : false;
       });
     }
-
     const withTimestamps = base.map((entry) => ({
       ...entry,
       timestampMs:
@@ -902,7 +913,6 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
           ? Date.parse(entry.item.modifiedAt) || 0
           : Date.parse(entry.short.publishedAt || '') || 0,
     }));
-
     return orderShortsFeed(withTimestamps, {
       mode: feedOrderMode,
       feedSeed,
@@ -954,7 +964,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     }
   }, [filteredShorts.length, activeIndex]);
 
-  // Snap-scroll IntersectionObserver for Shorts auto-play
+  // Snap-scroll IntersectionObserver + scroll-index sync for seamless Shorts auto-play
   useEffect(() => {
     if (activeTab !== 'shorts' || shortsLayout !== 'feed' || filteredShorts.length === 0) return;
     const container = feedContainerRef.current;
@@ -963,19 +973,21 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
+          if (entry.isIntersecting && entry.intersectionRatio >= 0.55) {
             const idxStr = entry.target.getAttribute('data-index');
             if (idxStr !== null) {
               const idx = Number(idxStr);
               if (Number.isFinite(idx)) {
-                setActiveIndex(idx);
-                setPausedByTap(false);
+                setActiveIndex((prev) => {
+                  if (prev !== idx) setPausedByTap(false);
+                  return idx;
+                });
               }
             }
           }
         }
       },
-      { root: container, threshold: 0.65 }
+      { root: container, threshold: 0.55 }
     );
 
     slideRefs.current.forEach((el) => {
@@ -983,7 +995,35 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     });
 
     return () => observer.disconnect();
-  }, [activeTab, shortsLayout, filteredShorts.length]);
+  }, [activeTab, shortsLayout, filteredShorts]);
+
+  const handleFeedScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = feedContainerRef.current;
+      if (!el || el.clientHeight <= 0 || filteredShorts.length === 0) return;
+      const nextIdx = Math.max(
+        0,
+        Math.min(filteredShorts.length - 1, Math.round(el.scrollTop / el.clientHeight))
+      );
+      setActiveIndex((prev) => {
+        if (prev !== nextIdx) {
+          setPausedByTap(false);
+          return nextIdx;
+        }
+        return prev;
+      });
+    });
+  }, [filteredShorts.length]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
 
   // Mark active short as viewed for the "For You" recommendation engine (avoids burying watched clips as top priority)
   useEffect(() => {
@@ -1027,12 +1067,45 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
     setPlaybackRate(order[nextIdx]);
   };
 
-  const scrollToSlide = (targetIdx: number) => {
-    const clamped = Math.max(0, Math.min(filteredShorts.length - 1, targetIdx));
-    setActiveIndex(clamped);
-    setPausedByTap(false);
-    slideRefs.current[clamped]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  };
+  const scrollToSlide = useCallback(
+    (targetIdx: number, behavior: ScrollBehavior = 'smooth') => {
+      if (filteredShorts.length === 0) return;
+      const clamped = Math.max(0, Math.min(filteredShorts.length - 1, targetIdx));
+      setActiveIndex(clamped);
+      setPausedByTap(false);
+      const container = feedContainerRef.current;
+      if (container && container.clientHeight > 0) {
+        container.scrollTo({ top: clamped * container.clientHeight, behavior });
+      } else {
+        slideRefs.current[clamped]?.scrollIntoView({ behavior, block: 'start' });
+      }
+    },
+    [filteredShorts.length]
+  );
+
+  // Auto-advance YouTube Shorts embeds when enablejsapi reports playerState === 0 (ENDED)
+  useEffect(() => {
+    if (activeTab !== 'shorts' || shortsLayout !== 'feed' || !autoAdvance) return;
+    const onMessage = (e: MessageEvent) => {
+      if (
+        typeof e.origin !== 'string' ||
+        (!e.origin.includes('youtube-nocookie.com') && !e.origin.includes('youtube.com'))
+      ) {
+        return;
+      }
+      if (typeof e.data !== 'string' || !e.data.startsWith('{')) return;
+      try {
+        const parsed = JSON.parse(e.data) as { event?: string; info?: { playerState?: number } };
+        if (parsed?.info?.playerState === 0 && activeIndex < filteredShorts.length - 1) {
+          scrollToSlide(activeIndex + 1);
+        }
+      } catch {
+        // Ignore malformed postMessage payloads
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [activeTab, shortsLayout, autoAdvance, activeIndex, filteredShorts.length, scrollToSlide]);
 
   useEffect(() => {
     if (!lightboxImage) {
@@ -1354,11 +1427,33 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
   const activeFilterCreator = creatorFilterKey
     ? mergedCreators.find((c) => c.key === creatorFilterKey)
     : null;
+  const isMobileFullscreenFeed =
+    activeTab === 'shorts' && shortsLayout === 'feed' && !mobileControlsOpen;
 
   return (
     <div className="space-y-5 pb-6">
+      {activeTab === 'shorts' && shortsLayout === 'feed' && mobileControlsOpen && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-[#EC4899]/40 bg-[#EC4899]/10 px-3.5 py-2.5 md:hidden">
+          <span className="text-xs font-medium text-pink-100">
+            Adjust sources, topics, or filters below
+          </span>
+          <button
+            type="button"
+            onClick={() => setMobileControlsOpen(false)}
+            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#EC4899] px-3 py-1 text-xs font-semibold text-white"
+          >
+            <Play size={12} fill="currentColor" />
+            Back to Fullscreen
+          </button>
+        </div>
+      )}
+
       {/* Header Toolbar */}
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+      <div
+        className={`${
+          isMobileFullscreenFeed ? 'hidden md:flex' : 'flex'
+        } flex-col gap-3 lg:flex-row lg:items-center lg:justify-between`}
+      >
         <div>
           <h1 className="font-display text-2xl font-bold text-[#F1F5F9]">
             Shorts &amp; Gallery
@@ -1490,25 +1585,6 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 <div className="flex shrink-0 items-center gap-1 rounded-lg border border-[#1E293B] bg-[#111622] p-1">
                   <button
                     type="button"
-                    aria-pressed={feedOrderMode === 'algorithm'}
-                    onClick={() => {
-                      setFeedOrderMode('algorithm');
-                      setViewedSnapshot({ ...viewedAtMap });
-                      setActiveIndex(0);
-                      feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-                    }}
-                    title="Personalized algorithmic For You ordering"
-                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
-                      feedOrderMode === 'algorithm'
-                        ? 'bg-[#EC4899] text-white'
-                        : 'text-[#94A3B8] hover:text-white'
-                    }`}
-                  >
-                    <Sparkles size={12} />
-                    For You
-                  </button>
-                  <button
-                    type="button"
                     aria-pressed={feedOrderMode === 'random'}
                     onClick={() => {
                       setFeedOrderMode('random');
@@ -1529,10 +1605,28 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    aria-pressed={feedOrderMode === 'algorithm'}
+                    onClick={() => {
+                      setFeedOrderMode('algorithm');
+                      setViewedSnapshot({ ...viewedAtMap });
+                      setActiveIndex(0);
+                      feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    title="Personalized algorithmic For You ordering"
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
+                      feedOrderMode === 'algorithm'
+                        ? 'bg-[#EC4899] text-white'
+                        : 'text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    <Sparkles size={12} />
+                    For You
+                  </button>
+                  <button
+                    type="button"
                     aria-pressed={feedOrderMode === 'latest'}
                     onClick={() => {
                       setFeedOrderMode('latest');
-                      setViewedSnapshot({ ...viewedAtMap });
                       setActiveIndex(0);
                       feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
@@ -1547,20 +1641,24 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   </button>
                 </div>
 
-                {unifiedShorts.length > 1 && feedOrderMode !== 'latest' && (
+                {(unifiedShorts.length > 1 || discoverEnabled) && (
                   <button
                     type="button"
+                    disabled={discoverLoading}
                     onClick={() => {
-                      setViewedSnapshot({ ...viewedAtMap });
                       setFeedSeed((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
+                      setViewedSnapshot({ ...viewedAtMap });
                       setActiveIndex(0);
                       feedContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                      if (discoverEnabled) {
+                        void loadDiscoveredShorts(true);
+                      }
                     }}
-                    title="Reshuffle feed order"
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#CBD5E1] hover:border-[#EC4899]/60 hover:text-white whitespace-nowrap shrink-0"
+                    title="Pull fresh online Shorts & reshuffle"
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#1E293B] bg-[#111622] px-2.5 text-xs font-medium text-[#CBD5E1] hover:border-[#EC4899]/60 hover:text-white disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
-                    <RefreshCw size={12} />
-                    Reshuffle
+                    <RefreshCw size={12} className={discoverLoading ? 'animate-spin' : ''} />
+                    {discoverLoading ? 'Loading Mix...' : 'New Mix'}
                   </button>
                 )}
 
@@ -1586,7 +1684,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   <option value="youtube">YouTube Shorts</option>
                   <option value="tiktok">TikTok</option>
                   <option value="instagram">Reels</option>
-                  <option value="reddit">Reddit</option>
+                  <option value="reddit">Reddit Video</option>
                   <option value="vimeo">Vimeo</option>
                   <option value="rss">RSS Video Feeds</option>
                   <option value="local">Local Clips</option>
@@ -1655,7 +1753,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
       {/* Quick Online Short / TikTok / Reel Streamer & Multi-Platform Creator Sync Bar */}
       {activeTab === 'shorts' && (
-        <div className="space-y-2.5">
+        <div className={`${isMobileFullscreenFeed ? 'hidden md:block' : 'block'} space-y-2.5`}>
           <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
             <form
               onSubmit={(e) => void handleWatchDirectShortUrl(e)}
@@ -1911,7 +2009,11 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
 
       {/* Organize YouTube Shorts -> Gallery Folder Strip */}
       {(youtubeShortsCount > 0 || organizeNotice) && (
-        <div className="flex flex-col justify-between gap-3 rounded-xl border border-[#EC4899]/35 bg-[#111622] px-4 py-3 sm:flex-row sm:items-center">
+        <div
+          className={`${
+            isMobileFullscreenFeed ? 'hidden md:flex' : 'flex'
+          } flex-col justify-between gap-3 rounded-xl border border-[#EC4899]/35 bg-[#111622] px-4 py-3 sm:flex-row sm:items-center`}
+        >
           <div className="min-w-0 space-y-0.5">
             {youtubeShortsCount > 0 && (
               <p className="text-xs font-medium text-[#F1F5F9]">
@@ -1977,26 +2079,88 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
           )}
 
           {filteredShorts.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-2xl border border-[#1E293B] bg-[#111622] px-6 py-16 text-center">
+            <div
+              className={`${
+                isMobileFullscreenFeed
+                  ? 'fixed inset-x-0 top-0 bottom-[calc(3.75rem+env(safe-area-inset-bottom,0px))] z-30 flex flex-col items-center justify-center bg-[#05070B] px-6 text-center md:static md:inset-auto md:z-auto md:rounded-2xl md:border md:border-[#1E293B] md:bg-[#111622] md:py-16'
+                  : 'flex flex-col items-center justify-center rounded-2xl border border-[#1E293B] bg-[#111622] px-6 py-16 text-center'
+              }`}
+            >
+              {isMobileFullscreenFeed && (
+                <div className="absolute inset-x-0 top-0 flex items-center justify-between gap-2 px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 md:hidden">
+                  <span className="font-display text-sm font-bold text-white">Shorts</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShortsLayout('grid')}
+                      className="inline-flex min-h-[36px] items-center gap-1 rounded-full border border-white/15 bg-black/70 px-3 text-xs font-medium text-white backdrop-blur-md"
+                    >
+                      <Grid size={13} />
+                      Grid
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMobileControlsOpen(true)}
+                      className="inline-flex min-h-[36px] items-center gap-1 rounded-full border border-white/15 bg-black/70 px-3 text-xs font-medium text-white backdrop-blur-md"
+                    >
+                      <SlidersHorizontal size={13} />
+                      Topics &amp; Sources
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[#EC4899]/15 text-[#EC4899]">
                 <Smartphone size={24} />
               </div>
               <h2 className="font-display mt-4 text-lg font-semibold text-[#F1F5F9]">
-                {unifiedShorts.length > 0 ? 'No Shorts match this filter' : 'Shorts Feed Ready'}
+                {discoverLoading
+                  ? 'Loading Online Shorts Mix...'
+                  : unifiedShorts.length > 0
+                    ? 'No Shorts match this filter'
+                    : 'Shorts Feed Ready'}
               </h2>
               <p className="mt-2 max-w-lg text-sm text-[#94A3B8]">
-                {hasGalleryDir
-                  ? 'Watch online YouTube Shorts by syncing any @handle above, grab clips directly to Gallery, or drop vertical videos into your Gallery / Shorts folders.'
-                  : 'Sync any YouTube channel above to stream Shorts immediately online, or configure your local Gallery / Shorts folder in Settings.'}
+                {discoverLoading
+                  ? 'Fetching random online YouTube Shorts, TikToks, and Reels for autoplay...'
+                  : hasGalleryDir
+                    ? 'Turn on Online Mix for automatic random YouTube/TikTok/Reels discovery, sync creators above, or drop vertical videos into your Gallery folder.'
+                    : 'Turn on Online Mix to stream random Shorts immediately online, or configure your local Gallery / Shorts folder in Dashboard & Settings.'}
               </p>
               <div className="mt-6 flex flex-wrap justify-center gap-3">
                 <button
                   type="button"
-                  onClick={() => setActiveTab('channels')}
-                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#EC4899] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DB2777]"
+                  disabled={discoverLoading}
+                  onClick={() => {
+                    setDiscoverEnabled(true);
+                    setSourceFilter('all');
+                    setPlatformFilter('all');
+                    setCreatorFilterKey(null);
+                    setShortsSearch('');
+                    void loadDiscoveredShorts(true);
+                  }}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#EC4899] px-4 py-2 text-xs font-semibold text-white hover:bg-[#DB2777] disabled:opacity-50"
+                >
+                  <RefreshCw size={15} className={discoverLoading ? 'animate-spin' : ''} />
+                  {discoverLoading ? 'Loading Online Mix...' : 'Load Random Online Mix'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileControlsOpen(false);
+                    setActiveTab('channels');
+                  }}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
                 >
                   <Users size={15} />
                   Feeds &amp; Channels
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobileControlsOpen(true)}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] md:hidden"
+                >
+                  <SlidersHorizontal size={15} />
+                  Topics &amp; Filters
                 </button>
                 <button
                   type="button"
@@ -2006,37 +2170,127 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   <Settings size={15} />
                   Set Gallery Folder
                 </button>
-                <button
-                  type="button"
-                  onClick={onOpenLocalFiles}
-                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D]"
-                >
-                  <FolderOpen size={15} />
-                  Open Local Clips
-                </button>
               </div>
             </div>
           ) : shortsLayout === 'feed' ? (
-            /* Vertical 9:16 TikTok / YouTube Shorts Snap Player */
-            <div className="relative flex justify-center">
+            /* Vertical 9:16 TikTok / YouTube Shorts Snap Player (Edge-to-Edge Fullscreen on Mobile) */
+            <div
+              className={
+                isMobileFullscreenFeed
+                  ? 'fixed inset-x-0 top-0 bottom-[calc(3.75rem+env(safe-area-inset-bottom,0px))] z-30 flex justify-center bg-black md:static md:inset-auto md:z-auto md:bg-transparent'
+                  : 'relative flex justify-center'
+              }
+            >
+              {/* Mobile Floating Social-App Top Bar (For You / Random / Filters / Grid) */}
+              {isMobileFullscreenFeed && (
+                <div className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/35 to-transparent px-3 pt-[max(0.625rem,env(safe-area-inset-top))] pb-6 md:hidden">
+                  <div className="pointer-events-auto flex items-center gap-1 rounded-full border border-white/15 bg-black/55 p-1 backdrop-blur-md">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFeedOrderMode('algorithm');
+                        setSourceFilter('all');
+                        setViewedSnapshot({ ...viewedAtMap });
+                        scrollToSlide(0);
+                      }}
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                        feedOrderMode === 'algorithm' && sourceFilter !== 'discover'
+                          ? 'bg-[#EC4899] text-white'
+                          : 'text-[#CBD5E1]'
+                      }`}
+                    >
+                      For You
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFeedOrderMode('random');
+                        setSourceFilter('all');
+                        setViewedSnapshot({ ...viewedAtMap });
+                        setFeedSeed((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
+                        scrollToSlide(0);
+                      }}
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                        feedOrderMode === 'random' && sourceFilter !== 'discover'
+                          ? 'bg-[#EC4899] text-white'
+                          : 'text-[#CBD5E1]'
+                      }`}
+                    >
+                      Random
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSourceFilter((prev) => (prev === 'discover' ? 'all' : 'discover'));
+                        scrollToSlide(0);
+                      }}
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                        sourceFilter === 'discover'
+                          ? 'bg-sky-500 text-white'
+                          : 'text-[#CBD5E1]'
+                      }`}
+                    >
+                      Unlisted
+                    </button>
+                  </div>
+
+                  <div className="pointer-events-auto flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      aria-label={autoAdvance ? 'Switch to Loop Clip' : 'Switch to Auto-Next'}
+                      onClick={() => setAutoAdvance((a) => !a)}
+                      className={`flex h-9 items-center gap-1 rounded-full border px-2.5 text-[11px] font-semibold backdrop-blur-md ${
+                        autoAdvance
+                          ? 'border-[#EC4899]/60 bg-[#EC4899]/80 text-white'
+                          : 'border-white/15 bg-black/55 text-[#CBD5E1]'
+                      }`}
+                    >
+                      {autoAdvance ? <FastForward size={12} /> : <Repeat size={12} />}
+                      <span>{autoAdvance ? 'Auto' : 'Loop'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Switch to Shorts Grid"
+                      onClick={() => setShortsLayout('grid')}
+                      className="flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md"
+                    >
+                      <Grid size={15} />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Shorts Controls & Topics"
+                      onClick={() => setMobileControlsOpen(true)}
+                      className="flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md"
+                    >
+                      <SlidersHorizontal size={15} />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div
                 ref={feedContainerRef}
-                onTouchStart={(e) => {
-                  touchStartYRef.current = e.touches[0]?.clientY ?? null;
-                }}
-                onTouchEnd={(e) => {
-                  if (touchStartYRef.current === null) return;
-                  const endY = e.changedTouches[0]?.clientY ?? touchStartYRef.current;
-                  const dy = touchStartYRef.current - endY;
-                  touchStartYRef.current = null;
-                  if (Math.abs(dy) > 54) {
-                    scrollToSlide(dy > 0 ? activeIndex + 1 : activeIndex - 1);
-                  }
-                }}
-                className="h-[calc(100dvh-13.5rem)] min-h-[420px] sm:h-[calc(100dvh-14.5rem)] sm:min-h-[520px] w-full max-w-2xl snap-y snap-mandatory overflow-y-auto rounded-2xl border border-[#1E293B] bg-[#05070B] no-scrollbar"
+                onScroll={handleFeedScroll}
+                className={
+                  isMobileFullscreenFeed
+                    ? 'h-full w-full snap-y snap-mandatory overflow-y-auto bg-black no-scrollbar md:h-[calc(100dvh-14.5rem)] md:min-h-[520px] md:max-w-2xl md:rounded-2xl md:border md:border-[#1E293B] md:bg-[#05070B]'
+                    : 'h-[calc(100dvh-13.5rem)] min-h-[420px] sm:h-[calc(100dvh-14.5rem)] sm:min-h-[520px] w-full max-w-2xl snap-y snap-mandatory overflow-y-auto rounded-2xl border border-[#1E293B] bg-[#05070B] no-scrollbar'
+                }
               >
                 {filteredShorts.map((entry, idx) => {
                   const isActive = idx === activeIndex;
+                  if (Math.abs(idx - activeIndex) > 2) {
+                    return (
+                      <div
+                        key={entry.uid}
+                        data-index={idx}
+                        ref={(el) => {
+                          slideRefs.current[idx] = el;
+                        }}
+                        className="h-full w-full snap-start shrink-0"
+                      />
+                    );
+                  }
                   const isLiked = likedSet.has(entry.uid);
                   const creator = entry.creator;
                   const badge = getPlatformBadge(creator);
@@ -2056,14 +2310,34 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                         ref={(el) => {
                           slideRefs.current[idx] = el;
                         }}
-                        className="relative flex h-full w-full snap-start items-center justify-center p-1.5 sm:p-4"
+                        className={`relative flex h-full w-full snap-start snap-always items-center justify-center ${
+                          isMobileFullscreenFeed ? 'p-0 md:p-4' : 'p-1.5 sm:p-4'
+                        }`}
                       >
-                        <div className="relative flex aspect-[9/16] h-full max-h-full w-auto max-w-full items-center justify-center overflow-hidden rounded-2xl border border-[#1E293B] bg-black shadow-2xl">
+                        <div
+                          className={`relative flex items-center justify-center overflow-hidden bg-black shadow-2xl ${
+                            isMobileFullscreenFeed
+                              ? 'h-full w-full md:aspect-[9/16] md:h-full md:max-h-full md:w-auto md:max-w-full md:rounded-2xl md:border md:border-[#1E293B]'
+                              : 'aspect-[9/16] h-full max-h-full w-auto max-w-full rounded-2xl border border-[#1E293B]'
+                          }`}
+                        >
                           {isActive && ytId ? (
                             <iframe
-                              key={`${ytId}_${muted ? 'm' : 'u'}`}
-                              src={`https://www.youtube-nocookie.com/embed/${ytId}?autoplay=1&loop=1&playlist=${ytId}&playsinline=1&rel=0&enablejsapi=1&mute=${muted ? 1 : 0}`}
+                              key={`${ytId}_${muted ? 'm' : 'u'}_${autoAdvance ? 'a' : 'l'}`}
+                              src={`https://www.youtube-nocookie.com/embed/${ytId}?autoplay=1${
+                                autoAdvance ? '' : `&loop=1&playlist=${ytId}`
+                              }&playsinline=1&rel=0&enablejsapi=1&mute=${muted ? 1 : 0}`}
                               title={entry.title}
+                              onLoad={(e) => {
+                                try {
+                                  e.currentTarget.contentWindow?.postMessage(
+                                    JSON.stringify({ event: 'listening', id: ytId }),
+                                    '*'
+                                  );
+                                } catch {
+                                  // ignore cross-origin guard
+                                }
+                              }}
                               allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
                               allowFullScreen
                               className="h-full w-full border-0"
@@ -2163,7 +2437,9 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                                 e.stopPropagation();
                                 setMuted(false);
                               }}
-                              className="absolute top-3 left-3 z-20 inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/20 bg-black/75 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-md hover:bg-black/90"
+                              className={`absolute left-3 z-20 inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-white/20 bg-black/70 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-md hover:bg-black/90 ${
+                                isMobileFullscreenFeed ? 'top-14 md:top-3' : 'top-3'
+                              }`}
                             >
                               <VolumeX size={14} />
                               Tap for Sound
@@ -2348,69 +2624,79 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                   const item = entry.item;
                   const cleanTitle = entry.title;
 
-                  return (
-                    <div
-                      key={entry.uid}
-                      data-index={idx}
-                      ref={(el) => {
-                        slideRefs.current[idx] = el;
-                      }}
-                      className="relative flex h-full w-full snap-start items-center justify-center p-1.5 sm:p-4"
-                    >
-                      <div className="relative flex aspect-[9/16] h-full max-h-full w-auto max-w-full items-center justify-center overflow-hidden rounded-2xl border border-[#1E293B] bg-black shadow-2xl">
-                        <video
-                          ref={(el) => {
-                            videoRefs.current[idx] = el;
-                          }}
-                          src={Math.abs(idx - activeIndex) <= 1 ? item.streamUrl : undefined}
-                          poster={item.thumbUrl || item.artworkUrl}
-                          autoPlay={isActive && !pausedByTap}
-                          playsInline
-                          loop={!autoAdvance}
-                          onCanPlay={(e) => {
-                            if (idx === activeIndex && !pausedByTap) {
-                              e.currentTarget.play().catch(() => {});
-                            }
-                          }}
-                          onLoadedData={(e) => {
-                            if (idx === activeIndex && !pausedByTap) {
-                              e.currentTarget.play().catch(() => {});
-                            }
-                          }}
-                          onEnded={() => {
-                            if (autoAdvance && idx < filteredShorts.length - 1) {
-                              scrollToSlide(idx + 1);
-                            }
-                          }}
-                          muted={muted}
-                          preload="metadata"
-                          onClick={() => {
-                            const v = videoRefs.current[idx];
-                            if (!v) return;
-                            if (v.paused) {
-                              setPausedByTap(false);
-                              v.play().catch(() => {});
-                            } else {
-                              setPausedByTap(true);
-                              v.pause();
-                            }
-                          }}
-                          className="h-full w-full cursor-pointer object-cover"
-                        />
-
-                        {isActive && muted && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setMuted(false);
+                    return (
+                      <div
+                        key={entry.uid}
+                        data-index={idx}
+                        ref={(el) => {
+                          slideRefs.current[idx] = el;
+                        }}
+                        className={`relative flex h-full w-full snap-start snap-always items-center justify-center ${
+                          isMobileFullscreenFeed ? 'p-0 md:p-4' : 'p-1.5 sm:p-4'
+                        }`}
+                      >
+                        <div
+                          className={`relative flex items-center justify-center overflow-hidden bg-black shadow-2xl ${
+                            isMobileFullscreenFeed
+                              ? 'h-full w-full md:aspect-[9/16] md:h-full md:max-h-full md:w-auto md:max-w-full md:rounded-2xl md:border md:border-[#1E293B]'
+                              : 'aspect-[9/16] h-full max-h-full w-auto max-w-full rounded-2xl border border-[#1E293B]'
+                          }`}
+                        >
+                          <video
+                            ref={(el) => {
+                              videoRefs.current[idx] = el;
                             }}
-                            className="absolute top-3 left-3 z-20 inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/20 bg-black/75 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-md hover:bg-black/90"
-                          >
-                            <VolumeX size={14} />
-                            Tap for Sound
-                          </button>
-                        )}
+                            src={Math.abs(idx - activeIndex) <= 1 ? item.streamUrl : undefined}
+                            poster={item.thumbUrl || item.artworkUrl}
+                            autoPlay={isActive && !pausedByTap}
+                            playsInline
+                            loop={!autoAdvance}
+                            onCanPlay={(e) => {
+                              if (idx === activeIndex && !pausedByTap) {
+                                e.currentTarget.play().catch(() => {});
+                              }
+                            }}
+                            onLoadedData={(e) => {
+                              if (idx === activeIndex && !pausedByTap) {
+                                e.currentTarget.play().catch(() => {});
+                              }
+                            }}
+                            onEnded={() => {
+                              if (autoAdvance && idx < filteredShorts.length - 1) {
+                                scrollToSlide(idx + 1);
+                              }
+                            }}
+                            muted={muted}
+                            preload="metadata"
+                            onClick={() => {
+                              const v = videoRefs.current[idx];
+                              if (!v) return;
+                              if (v.paused) {
+                                setPausedByTap(false);
+                                v.play().catch(() => {});
+                              } else {
+                                setPausedByTap(true);
+                                v.pause();
+                              }
+                            }}
+                            className="h-full w-full cursor-pointer object-cover"
+                          />
+
+                          {isActive && muted && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setMuted(false);
+                              }}
+                              className={`absolute left-3 z-20 inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-white/20 bg-black/70 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-md hover:bg-black/90 ${
+                                isMobileFullscreenFeed ? 'top-14 md:top-3' : 'top-3'
+                              }`}
+                            >
+                              <VolumeX size={14} />
+                              Tap for Sound
+                            </button>
+                          )}
 
                         {isActive && pausedByTap && (
                           <button
@@ -2612,8 +2898,9 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             </div>
           ) : (
             /* 9:16 Unified Shorts Grid (Local + Online YouTube Shorts) */
+            <>
             <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-              {filteredShorts.map((entry, idx) => {
+              {filteredShorts.slice(0, gridVisibleCount).map((entry, idx) => {
                 const creator = entry.creator;
                 const badge = getPlatformBadge(creator);
                 const isLiked = likedSet.has(entry.uid);
@@ -2626,8 +2913,10 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                       <button
                         type="button"
                         onClick={() => {
+                          setActiveIndex(idx);
+                          setPausedByTap(false);
                           setShortsLayout('feed');
-                          window.setTimeout(() => scrollToSlide(idx), 60);
+                          window.setTimeout(() => scrollToSlide(idx, 'auto'), 40);
                         }}
                         className="w-full text-left"
                       >
@@ -2647,7 +2936,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                             </div>
                           )}
                           <span
-                            className={`absolute top-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${badge.cls}`}
+                            className={`absolute top-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${badge.cls}`}
                           >
                             <Play size={10} fill="currentColor" />
                             {entry.isDiscovered ? `Unlisted · ${badge.label}` : badge.label}
@@ -2711,10 +3000,10 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           e.stopPropagation();
                           toggleLikeShort(entry.uid);
                         }}
-                        className={`absolute top-2 right-2 flex h-9 w-9 items-center justify-center rounded-full backdrop-blur-md transition-colors ${
+                        className={`absolute top-2 right-2 flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
                           isLiked
                             ? 'bg-[#EC4899] text-white'
-                            : 'bg-black/75 text-[#CBD5E1] hover:bg-[#EC4899] hover:text-white'
+                            : 'bg-black/80 text-[#CBD5E1] hover:bg-[#EC4899] hover:text-white'
                         }`}
                       >
                         <Heart size={13} fill={isLiked ? 'currentColor' : 'none'} />
@@ -2727,12 +3016,14 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 const cleanTitle = entry.title;
                 const thumbSrc = item.thumbUrl || item.artworkUrl;
                 return (
-                  <div key={entry.uid} className="group relative text-left">
+                  <div key={entry.uid} className="cv-auto group relative text-left">
                     <button
                       type="button"
                       onClick={() => {
+                        setActiveIndex(idx);
+                        setPausedByTap(false);
                         setShortsLayout('feed');
-                        window.setTimeout(() => scrollToSlide(idx), 60);
+                        window.setTimeout(() => scrollToSlide(idx, 'auto'), 40);
                       }}
                       className="w-full text-left"
                     >
@@ -2752,7 +3043,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           </div>
                         )}
 
-                        <span className={`absolute top-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${badge.cls}`}>
+                        <span className={`absolute top-2 left-2 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${badge.cls}`}>
                           <Play size={10} fill="currentColor" />
                           {badge.label}
                         </span>
@@ -2781,10 +3072,10 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                         e.stopPropagation();
                         toggleLikeShort(entry.uid);
                       }}
-                      className={`absolute top-2 right-2 flex h-9 w-9 items-center justify-center rounded-full backdrop-blur-md transition-colors ${
+                      className={`absolute top-2 right-2 flex h-9 w-9 items-center justify-center rounded-full transition-colors ${
                         isLiked
                           ? 'bg-[#EC4899] text-white'
-                          : 'bg-black/75 text-[#CBD5E1] hover:bg-[#EC4899] hover:text-white'
+                          : 'bg-black/80 text-[#CBD5E1] hover:bg-[#EC4899] hover:text-white'
                       }`}
                     >
                       <Heart size={13} fill={isLiked ? 'currentColor' : 'none'} />
@@ -2798,7 +3089,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                           e.stopPropagation();
                           onEditMetadata(item);
                         }}
-                        className="absolute top-12 right-2 flex h-9 w-9 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] opacity-90 backdrop-blur-md transition-opacity hover:bg-[#EC4899] hover:text-white sm:opacity-0 sm:group-hover:opacity-100"
+                        className="absolute top-12 right-2 flex h-9 w-9 items-center justify-center rounded-full bg-black/80 text-[#CBD5E1] opacity-90 transition-opacity hover:bg-[#EC4899] hover:text-white sm:opacity-0 sm:group-hover:opacity-100"
                       >
                         <Edit3 size={13} />
                       </button>
@@ -2807,6 +3098,18 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                 );
               })}
             </div>
+            {filteredShorts.length > gridVisibleCount && (
+              <div className="mt-5 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setGridVisibleCount((n) => n + 60)}
+                  className="rounded-xl border border-[#1E293B] bg-[#111622] px-5 py-2.5 text-xs font-semibold text-[#F1F5F9] hover:border-[#EC4899]/60 hover:bg-[#161D2D]"
+                >
+                  Show More ({filteredShorts.length - gridVisibleCount} remaining)
+                </button>
+              </div>
+            )}
+            </>
           )}
         </div>
       )}
@@ -3426,11 +3729,12 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
             </button>
           </div>
         ) : (
+          <>
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-            {filteredPhotos.map((item) => {
+            {filteredPhotos.slice(0, photosVisibleCount).map((item) => {
               const cleanTitle = getCleanMediaTitle(item);
               return (
-                <div key={item.id} className="group relative text-left">
+                <div key={item.id} className="cv-auto group relative text-left">
                   <button
                     type="button"
                     onClick={() => setLightboxImage(item)}
@@ -3441,6 +3745,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                         src={item.artworkUrl || item.streamUrl}
                         alt={cleanTitle}
                         loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                       />
@@ -3457,7 +3762,7 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
                       e.stopPropagation();
                       void handleInspectSpecs(item);
                     }}
-                    className="absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full bg-black/75 text-[#CBD5E1] opacity-90 backdrop-blur-md transition-opacity hover:bg-[#EC4899] hover:text-white sm:opacity-0 sm:group-hover:opacity-100"
+                    className="absolute top-2 right-2 flex h-8 w-8 items-center justify-center rounded-full bg-black/80 text-[#CBD5E1] opacity-90 transition-opacity hover:bg-[#EC4899] hover:text-white sm:opacity-0 sm:group-hover:opacity-100"
                   >
                     <Activity size={13} />
                   </button>
@@ -3465,6 +3770,18 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
               );
             })}
           </div>
+          {filteredPhotos.length > photosVisibleCount && (
+            <div className="mt-5 flex justify-center">
+              <button
+                type="button"
+                onClick={() => setPhotosVisibleCount((n) => n + 80)}
+                className="rounded-xl border border-[#1E293B] bg-[#111622] px-5 py-2.5 text-xs font-semibold text-[#F1F5F9] hover:border-[#EC4899]/60 hover:bg-[#161D2D]"
+              >
+                Show More ({filteredPhotos.length - photosVisibleCount} remaining)
+              </button>
+            </div>
+          )}
+          </>
         )
       )}
 
@@ -3786,4 +4103,4 @@ export const ShortsView: React.FC<ShortsViewProps> = ({
       )}
     </div>
   );
-};
+});
