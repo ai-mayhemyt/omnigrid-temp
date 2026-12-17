@@ -140,3 +140,25 @@ export function resolveVideoChannel(
   }
   return options.folderChannelByVideoId.get(item.id) || null;
 }
+
+export function resolveFolderMatchedChannel(
+  folderName: string,
+  options: {
+    channels: YouTubeChannel[];
+    channelById: Map<string, YouTubeChannel>;
+    folderChannelOverrides: Record<string, string>;
+  }
+): { channel: YouTubeChannel | undefined; isManualOverride: boolean } {
+  const folderKey = String(folderName || '').trim().toLowerCase();
+  const overrideId = options.folderChannelOverrides[folderKey];
+  if (overrideId === '__unlinked__') {
+    return { channel: undefined, isManualOverride: true };
+  }
+  if (overrideId) {
+    return { channel: options.channelById.get(overrideId), isManualOverride: true };
+  }
+  return {
+    channel: matchFolderToChannel(folderName, options.channels),
+    isManualOverride: false,
+  };
+}

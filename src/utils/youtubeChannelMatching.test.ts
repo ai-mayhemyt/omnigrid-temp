@@ -5,6 +5,7 @@ import {
   findSimilarChannelNameGroups,
   matchFolderToChannel,
   rankChannelsForQuery,
+  resolveFolderMatchedChannel,
   resolveVideoChannel,
 } from './youtubeChannelMatching';
 
@@ -79,4 +80,38 @@ test('resolveVideoChannel respects manual overrides and __unlinked__', () => {
     resolveVideoChannel({ id: 'vid_3' }, { channelById: byId, folderChannelByVideoId: folderByVideo, videoChannelOverrides: overrides })?.channelId,
     'UC1111111111111111111111'
   );
+});
+
+test('resolveFolderMatchedChannel pins manual override even when same-named channel exists and override channel is not yet hydrated', () => {
+  const wrongChannel = makeChannel({
+    channelId: 'UC5rd6RBInFaUrILDaFRl-2g',
+    title: 'Nicktendo',
+    handle: '@Nicktendo',
+  });
+  const rightChannel = makeChannel({
+    channelId: 'UCSK-enY0osHs43nB_qVNIVg',
+    title: 'NICKtendo',
+    handle: '@NICKtendoReviews',
+  });
+
+  // Override points to UCSK..., while only wrongChannel is loaded so far: must NEVER fall back to wrongChannel
+  const pendingHydration = resolveFolderMatchedChannel('NICKtendo', {
+    channels: [wrongChannel],
+    channelById: new Map([[wrongChannel.channelId, wrongChannel]]),
+    folderChannelOverrides: { nicktendo: rightChannel.channelId },
+  });
+  assert.equal(pendingHydration.isManualOverride, true);
+  assert.equal(pendingHydration.channel, undefined);
+
+  // Once both or rightChannel load, override resolves strictly to UCSK...
+  const hydrated = resolveFolderMatchedChannel('NICKtendo', {
+    channels: [wrongChannel, rightChannel],
+    channelById: new Map([
+      [wrongChannel.channelId, wrongChannel],
+      [rightChannel.channelId, rightChannel],
+    ]),
+    folderChannelOverrides: { nicktendo: rightChannel.channelId },
+  });
+  assert.equal(hydrated.isManualOverride, true);
+  assert.equal(hydrated.channel?.channelId, rightChannel.channelId);
 });

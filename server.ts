@@ -568,15 +568,16 @@ async function startServer() {
 
   function normalizeYouTubeChannelUrl(rawQuery: string): string {
     const q = rawQuery.trim();
-    const ucMatch = q.match(/(?:youtube\.com\/channel\/)?(UC[A-Za-z0-9_-]{20,})/i);
+    const ucMatch = q.match(/(?:youtube\.com\/channel\/)?(UC[A-Za-z0-9_-]{20,24})(?:[/?#].*)?$/i);
     if (ucMatch?.[1] && (!/^https?:\/\//i.test(q) || q.includes('/channel/'))) {
       return `https://www.youtube.com/channel/${ucMatch[1]}`;
     }
     if (/^https?:\/\//i.test(q)) {
-      return q.replace(/\/(videos|streams|shorts|live|about|featured)\/?$/i, '');
+      const noQuery = q.split(/[?#]/)[0];
+      return noQuery.replace(/\/(videos|streams|shorts|live|about|featured)\/?$/i, '');
     }
     if (q.startsWith('@')) {
-      return `https://www.youtube.com/${q}`;
+      return `https://www.youtube.com/${q.split(/[/?#]/)[0]}`;
     }
     return `https://www.youtube.com/@${q.replace(/^@/, '').replace(/\s+/g, '')}`;
   }
@@ -809,13 +810,17 @@ async function startServer() {
     };
 
     try {
+      const explicitUcMatch = rawQuery.match(
+        /(?:^|\/channel\/)(UC[A-Za-z0-9_-]{20,24})(?:[/?#].*)?$/i
+      );
+      const explicitUcId = explicitUcMatch?.[1] || '';
       const looksDirect =
         /^https?:\/\//i.test(rawQuery) ||
         rawQuery.startsWith('@') ||
-        /^UC[A-Za-z0-9_-]{20,}$/i.test(rawQuery);
+        Boolean(explicitUcId);
 
       let targetUrl = normalizeYouTubeChannelUrl(rawQuery);
-      let pageRes = await fetch(targetUrl, { headers: ytHeaders });
+      let pageRes = await fetch(targetUrl, { headers: ytHeaders, signal: AbortSignal.timeout(8000) });
       let html = pageRes.ok ? await pageRes.text() : '';
       let initialData = html
         ? extractJsonBlock(html, 'var ytInitialData = ') ||
@@ -828,18 +833,20 @@ async function startServer() {
       let c4 = data?.header?.c4TabbedHeaderRenderer;
       let pageHeader = data?.header?.pageHeaderRenderer?.content?.pageHeaderViewModel;
 
-      let channelId: string = meta?.externalId || c4?.channelId || '';
+      let channelId: string = meta?.externalId || c4?.channelId || explicitUcId || '';
       if (!channelId && html) {
-        const canonicalMatch = html.match(/https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]+)/);
-        if (canonicalMatch?.[1]) channelId = canonicalMatch[1];
+        const canonicalLinkMatch =
+          html.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]+)["']/i) ||
+          html.match(/https:\/\/www\.youtube\.com\/channel\/(UC[A-Za-z0-9_-]+)/);
+        if (canonicalLinkMatch?.[1]) channelId = canonicalLinkMatch[1];
       }
 
-      // If direct lookup failed or query was a plain channel name / ambiguous query, resolve via YouTube search
-      if (!channelId || (!looksDirect && !pageRes.ok)) {
+      // If direct lookup failed or query was a plain channel name / ambiguous query, resolve via YouTube search (never override an explicit UC... ID)
+      if (!explicitUcId && (!channelId || (!looksDirect && !pageRes.ok))) {
         const matches = await searchYouTubeChannels(rawQuery, ytHeaders);
         if (matches.length > 0) {
           targetUrl = `https://www.youtube.com/channel/${matches[0].channelId}`;
-          pageRes = await fetch(targetUrl, { headers: ytHeaders });
+          pageRes = await fetch(targetUrl, { headers: ytHeaders, signal: AbortSignal.timeout(8000) });
           if (pageRes.ok) {
             html = await pageRes.text();
             initialData =
@@ -2398,7 +2405,7 @@ async function startServer() {
       .split(',')
       .map((t) => t.trim())
       .filter(Boolean)
-      .slice(0, 4);
+      .slice(0, 6);
     const activeTopics = topics.length > 0 ? topics : ['TV Show Clips'];
     const platforms = rawPlatforms
       .split(',')
@@ -2414,466 +2421,582 @@ async function startServer() {
       return;
     }
 
-    const ytHeaders = {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-      'Accept-Language': 'en-US,en;q=0.9',
-      Cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+678',
-    };
+    try {
+      const ytHeaders = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+        Cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+678',
+      };
 
-    interface DiscoveredShortServerItem {
-      videoId: string;
-      title: string;
-      publishedAt?: string;
-      thumbnailUrl: string;
-      url: string;
-      streamUrl?: string;
-      embedUrl?: string;
-      viewsText?: string;
-      platform: 'youtube' | 'tiktok' | 'instagram' | 'reddit';
-      topic: string;
-      creatorName: string;
-      creatorHandle: string;
-      creatorChannelId?: string;
-      creatorAvatarUrl?: string;
-      creatorUrl?: string;
-      isDiscovered: true;
-    }
+      interface DiscoveredShortServerItem {
+        videoId: string;
+        title: string;
+        publishedAt?: string;
+        thumbnailUrl: string;
+        url: string;
+        streamUrl?: string;
+        embedUrl?: string;
+        viewsText?: string;
+        platform: 'youtube' | 'tiktok' | 'instagram' | 'reddit';
+        topic: string;
+        creatorName: string;
+        creatorHandle: string;
+        creatorChannelId?: string;
+        creatorAvatarUrl?: string;
+        creatorUrl?: string;
+        isDiscovered: true;
+      }
 
-    const parseDurationSec = (lenText?: string): number => {
-      if (!lenText) return Infinity;
-      const parts = lenText.trim().split(':').map(Number);
-      if (parts.some((n) => !Number.isFinite(n))) return Infinity;
-      if (parts.length === 2) return parts[0] * 60 + parts[1];
-      if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
-      return Infinity;
-    };
+      const parseDurationSec = (lenText?: string): number => {
+        if (!lenText) return Infinity;
+        const parts = lenText.trim().split(':').map(Number);
+        if (parts.some((n) => !Number.isFinite(n))) return Infinity;
+        if (parts.length === 2) return parts[0] * 60 + parts[1];
+        if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+        return Infinity;
+      };
 
-    const collected: DiscoveredShortServerItem[] = [];
-    const seenKeys = new Set<string>();
-    const sourcesUsedSet = new Set<string>();
-    const partialWarnings: string[] = [];
+      const collected: DiscoveredShortServerItem[] = [];
+      const seenKeys = new Set<string>();
+      const sourcesUsedSet = new Set<string>();
+      const partialWarnings: string[] = [];
 
-    const pushItem = (item: DiscoveredShortServerItem) => {
-      const k = `${item.platform}:${item.videoId}`;
-      if (!item.videoId || seenKeys.has(k)) return;
-      seenKeys.add(k);
-      collected.push(item);
-      sourcesUsedSet.add(item.platform);
-    };
+      const pushItem = (item: DiscoveredShortServerItem) => {
+        const k = `${item.platform}:${item.videoId}`;
+        if (!item.videoId || seenKeys.has(k)) return;
+        seenKeys.add(k);
+        collected.push(item);
+        sourcesUsedSet.add(item.platform);
+      };
 
-    const tasks: Array<Promise<void>> = [];
+      const perTopicYtLimit = Math.max(8, Math.floor(42 / activeTopics.length));
+      const tasks: Array<Promise<void>> = [];
 
-    for (const topic of activeTopics) {
-      if (activePlatforms.includes('youtube')) {
-        tasks.push(
-          (async () => {
-            try {
-              const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(
-                `${topic} #shorts`
-              )}&sp=EgIQAQ%3D%3D`;
-              const ytRes = await fetch(searchUrl, {
-                headers: ytHeaders,
-                signal: AbortSignal.timeout(7000),
-              });
-              if (!ytRes.ok) {
-                partialWarnings.push(`YouTube discovery (${ytRes.status})`);
-                return;
-              }
-              const html = await ytRes.text();
-              const initialData =
-                extractJsonBlock(html, 'var ytInitialData = ') ||
-                extractJsonBlock(html, 'window["ytInitialData"] = ');
-              if (!initialData) return;
-
+      for (const topic of activeTopics) {
+        if (activePlatforms.includes('youtube')) {
+          tasks.push(
+            (async () => {
               let ytTopicCount = 0;
-              const walkYt = (node: unknown) => {
-                if (!node || typeof node !== 'object' || ytTopicCount >= 18) return;
-                if (Array.isArray(node)) {
-                  for (const el of node) walkYt(el);
+              const fetchYtSearch = async (searchUrl: string) => {
+                const ytRes = await fetch(searchUrl, {
+                  headers: ytHeaders,
+                  signal: AbortSignal.timeout(5500),
+                });
+                if (!ytRes.ok) {
+                  partialWarnings.push(`YouTube discovery (${ytRes.status})`);
                   return;
                 }
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                const obj = node as Record<string, any>;
+                const html = await ytRes.text();
+                const initialData =
+                  extractJsonBlock(html, 'var ytInitialData = ') ||
+                  extractJsonBlock(html, 'window["ytInitialData"] = ');
+                if (!initialData) return;
 
-                if (obj.videoRenderer) {
-                  const v = obj.videoRenderer;
-                  const vidId = String(v?.videoId || '').trim();
-                  const navUrl = String(
-                    v?.navigationEndpoint?.commandMetadata?.webCommandMetadata?.url || ''
-                  );
-                  const lenText = String(v?.lengthText?.simpleText || '');
-                  const titleText = String(
-                    v?.title?.runs?.map((r: { text?: string }) => r.text || '').join('') ||
-                      v?.title?.simpleText ||
-                      ''
-                  ).trim();
-                  const isShortCandidate =
-                    navUrl.includes('/shorts/') ||
-                    parseDurationSec(lenText) <= 95 ||
-                    /#shorts?\b/i.test(titleText);
-                  if (vidId && isShortCandidate) {
-                    const ownerRun = v?.ownerText?.runs?.[0] || v?.longBylineText?.runs?.[0];
-                    const creatorName = String(ownerRun?.text || 'YouTube Creator').trim();
-                    const browseId = String(
-                      ownerRun?.navigationEndpoint?.browseEndpoint?.browseId || ''
-                    ).trim();
-                    const canonicalBase = String(
-                      ownerRun?.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl || ''
-                    ).trim();
-                    const creatorHandle = canonicalBase.includes('@')
-                      ? canonicalBase.slice(canonicalBase.indexOf('@'))
-                      : `@${creatorName.replace(/\s+/g, '')}`;
-                    const thumbs = v?.thumbnail?.thumbnails || [];
-                    let thumbUrl =
-                      (Array.isArray(thumbs) && thumbs[thumbs.length - 1]?.url) ||
-                      `https://i.ytimg.com/vi/${vidId}/oar2.jpg`;
-                    if (thumbUrl.startsWith('//')) thumbUrl = `https:${thumbUrl}`;
-                    const avatarThumbs =
-                      v?.channelThumbnailSupportedRenderers?.channelThumbnailWithLinkRenderer
-                        ?.thumbnail?.thumbnails || [];
-                    let avatarUrl =
-                      (Array.isArray(avatarThumbs) && avatarThumbs[avatarThumbs.length - 1]?.url) ||
-                      '';
-                    if (avatarUrl.startsWith('//')) avatarUrl = `https:${avatarUrl}`;
-                    const viewsText =
-                      v?.shortViewCountText?.simpleText ||
-                      v?.viewCountText?.simpleText ||
-                      undefined;
-
-                    pushItem({
-                      videoId: vidId,
-                      title: titleText || `${topic} Short`,
-                      thumbnailUrl: thumbUrl,
-                      url: `https://www.youtube.com/shorts/${vidId}`,
-                      viewsText,
-                      platform: 'youtube',
-                      topic,
-                      creatorName,
-                      creatorHandle,
-                      creatorChannelId: browseId || undefined,
-                      creatorAvatarUrl: avatarUrl || undefined,
-                      creatorUrl: browseId
-                        ? `https://www.youtube.com/channel/${browseId}`
-                        : `https://www.youtube.com/${creatorHandle}`,
-                      isDiscovered: true,
-                    });
-                    ytTopicCount += 1;
+                const walkYt = (node: unknown, depth = 0) => {
+                  if (!node || typeof node !== 'object' || depth > 28 || ytTopicCount >= perTopicYtLimit) {
+                    return;
                   }
-                } else if (obj.shortsLockupViewModel) {
-                  const vm = obj.shortsLockupViewModel;
-                  const vidId = String(
-                    vm?.onTap?.innertubeCommand?.reelWatchEndpoint?.videoId ||
-                      vm?.entityId?.replace(/^shorts-shelf-item-/, '') ||
-                      ''
-                  ).trim();
-                  const shortTitle = String(
-                    vm?.overlayMetadata?.primaryText?.content ||
-                      vm?.accessibilityText?.split(',')[0] ||
-                      `${topic} Short`
-                  ).trim();
-                  const viewsText = vm?.overlayMetadata?.secondaryText?.content || undefined;
-                  const thumbList = vm?.thumbnail?.sources || [];
-                  const thumb =
-                    (Array.isArray(thumbList) && thumbList[thumbList.length - 1]?.url) ||
-                    (vidId ? `https://i.ytimg.com/vi/${vidId}/oar2.jpg` : '');
-                  if (vidId && ytTopicCount < 18) {
-                    const slug = shortTitle.replace(/[^a-zA-Z0-9]+/g, '').slice(0, 14) || 'clips';
-                    pushItem({
-                      videoId: vidId,
-                      title: shortTitle,
-                      thumbnailUrl: thumb,
-                      url: `https://www.youtube.com/shorts/${vidId}`,
-                      viewsText,
-                      platform: 'youtube',
-                      topic,
-                      creatorName: `${topic} Shorts`,
-                      creatorHandle: `@${slug.toLowerCase()}`,
-                      isDiscovered: true,
-                    });
-                    ytTopicCount += 1;
+                  if (Array.isArray(node)) {
+                    for (const el of node) walkYt(el, depth + 1);
+                    return;
                   }
-                }
-
-                for (const val of Object.values(obj)) {
-                  if (val && typeof val === 'object') walkYt(val);
-                }
-              };
-              walkYt(initialData);
-            } catch {
-              partialWarnings.push(`YouTube timeout for "${topic}"`);
-            }
-          })()
-        );
-      }
-
-      if (activePlatforms.includes('tiktok')) {
-        tasks.push(
-          (async () => {
-            try {
-              const wmRes = await fetch(
-                `https://www.tikwm.com/api/feed/search?keywords=${encodeURIComponent(topic)}&count=15`,
-                {
-                  headers: { 'User-Agent': ytHeaders['User-Agent'] },
-                  signal: AbortSignal.timeout(7500),
-                }
-              );
-              if (!wmRes.ok) {
-                partialWarnings.push(
-                  'TikTok search rate-limited from this network (add @handles or URLs directly)'
-                );
-                return;
-              }
-              const wmJson = (await wmRes.json()) as {
-                data?: {
-                  videos?: Array<{
-                    video_id?: string;
-                    title?: string;
-                    cover?: string;
-                    origin_cover?: string;
-                    play?: string;
-                    hdplay?: string;
-                    play_count?: number;
-                    create_time?: number;
-                    author?: { nickname?: string; avatar?: string; unique_id?: string };
-                  }>;
-                };
-              };
-              for (const v of wmJson?.data?.videos || []) {
-                const vidId = String(v?.video_id || '').trim();
-                if (!vidId) continue;
-                const uniqueId = String(v.author?.unique_id || 'tiktokcreator').trim();
-                const creatorName = String(v.author?.nickname || uniqueId).trim();
-                const creatorHandle = `@${uniqueId}`;
-                const vidUrl = `https://www.tiktok.com/@${uniqueId}/video/${vidId}`;
-                const candMp4 = String(v.hdplay || v.play || '').trim();
-                const resolvedMp4 = candMp4.startsWith('/') ? `https://www.tikwm.com${candMp4}` : candMp4;
-                if (isSafePublicHttpUrl(resolvedMp4)) {
-                  shortsStreamUrlCache.set(vidUrl, {
-                    directUrl: resolvedMp4,
-                    expiresAt: Date.now() + 8 * 60 * 1000,
-                  });
-                }
-                pushItem({
-                  videoId: vidId,
-                  title: String(v.title || `${topic} TikTok`).slice(0, 140),
-                  publishedAt: v.create_time
-                    ? new Date(v.create_time * 1000).toISOString()
-                    : undefined,
-                  thumbnailUrl: String(v.cover || v.origin_cover || v.author?.avatar || ''),
-                  url: vidUrl,
-                  streamUrl: `/api/shorts/stream?url=${encodeURIComponent(vidUrl)}`,
-                  embedUrl: /^\d+$/.test(vidId)
-                    ? `https://www.tiktok.com/embed/v2/${vidId}?autoplay=1`
-                    : undefined,
-                  viewsText: v.play_count ? `${Number(v.play_count).toLocaleString()} plays` : undefined,
-                  platform: 'tiktok',
-                  topic,
-                  creatorName,
-                  creatorHandle,
-                  creatorAvatarUrl: v.author?.avatar || undefined,
-                  creatorUrl: `https://www.tiktok.com/${creatorHandle}`,
-                  isDiscovered: true,
-                });
-              }
-            } catch {
-              partialWarnings.push(`TikTok discovery unavailable for "${topic}"`);
-            }
-          })()
-        );
-      }
-
-      if (activePlatforms.includes('reddit')) {
-        tasks.push(
-          (async () => {
-            try {
-              const subs = resolveRedditSubredditsForTopic(topic);
-              const urls =
-                subs.length > 0
-                  ? subs.slice(0, 2).map((s) => `https://www.reddit.com/r/${encodeURIComponent(s)}/hot.json?limit=20`)
-                  : [`https://www.reddit.com/search.json?q=${encodeURIComponent(topic)}&sort=hot&t=week&limit=25`];
-
-              await Promise.all(
-                urls.map(async (redditUrl) => {
-                  const rRes = await fetch(redditUrl, {
-                    headers: { 'User-Agent': 'OmniGrid/3.0 (Media Server)' },
-                    signal: AbortSignal.timeout(6500),
-                  });
-                  if (!rRes.ok) return;
                   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                  const data = (await rRes.json()) as { data?: { children?: Array<{ data?: any }> } };
-                  for (const child of data?.data?.children || []) {
-                    const post = child?.data;
-                    if (!post || post.over_18) continue;
-                    const fallbackUrl =
-                      post?.secure_media?.reddit_video?.fallback_url ||
-                      post?.media?.reddit_video?.fallback_url ||
-                      post?.preview?.reddit_video_preview?.fallback_url ||
-                      (typeof post?.url_overridden_by_dest === 'string' &&
-                      /\.(mp4|m4v|webm)(\?|$)/i.test(post.url_overridden_by_dest)
-                        ? post.url_overridden_by_dest
-                        : '');
-                    const cleanStream = String(fallbackUrl || '').replace(/&amp;/g, '&').trim();
-                    if (!cleanStream || !isSafePublicHttpUrl(cleanStream)) continue;
-                    const thumbRaw =
-                      post?.preview?.images?.[0]?.source?.url ||
-                      (typeof post?.thumbnail === 'string' && post.thumbnail.startsWith('http')
-                        ? post.thumbnail
-                        : '');
-                    const subredditName = String(post.subreddit || 'videos');
-                    const authorName = String(post.author || subredditName);
-                    pushItem({
-                      videoId: String(
-                        post.id || crypto.createHash('sha1').update(cleanStream).digest('hex').slice(0, 10)
-                      ),
-                      title: decodeXmlEntities(String(post.title || `${topic} Clip`)).slice(0, 140),
-                      publishedAt: post.created_utc
-                        ? new Date(Number(post.created_utc) * 1000).toISOString()
-                        : undefined,
-                      thumbnailUrl: String(thumbRaw).replace(/&amp;/g, '&'),
-                      url: `https://www.reddit.com${post.permalink || ''}`,
-                      streamUrl: cleanStream,
-                      viewsText:
-                        typeof post.score === 'number'
-                          ? `${post.score.toLocaleString()} upvotes`
-                          : undefined,
-                      platform: 'reddit',
-                      topic,
-                      creatorName: `u/${authorName}`,
-                      creatorHandle: `r/${subredditName}`,
-                      creatorUrl: `https://www.reddit.com/r/${subredditName}`,
-                      isDiscovered: true,
+                  const obj = node as Record<string, any>;
+
+                  if (obj.videoRenderer) {
+                    const v = obj.videoRenderer;
+                    const vidId = String(v?.videoId || '').trim();
+                    const navUrl = String(
+                      v?.navigationEndpoint?.commandMetadata?.webCommandMetadata?.url || ''
+                    );
+                    const lenText = String(v?.lengthText?.simpleText || '');
+                    const titleText = String(
+                      v?.title?.runs?.map((r: { text?: string }) => r.text || '').join('') ||
+                        v?.title?.simpleText ||
+                        ''
+                    ).trim();
+                    const isShortCandidate =
+                      navUrl.includes('/shorts/') ||
+                      parseDurationSec(lenText) <= 95 ||
+                      /#shorts?\b/i.test(titleText);
+                    if (vidId && isShortCandidate) {
+                      const ownerRun = v?.ownerText?.runs?.[0] || v?.longBylineText?.runs?.[0];
+                      const creatorName = String(ownerRun?.text || 'YouTube Creator').trim();
+                      const browseId = String(
+                        ownerRun?.navigationEndpoint?.browseEndpoint?.browseId || ''
+                      ).trim();
+                      const canonicalBase = String(
+                        ownerRun?.navigationEndpoint?.browseEndpoint?.canonicalBaseUrl || ''
+                      ).trim();
+                      const creatorHandle = canonicalBase.includes('@')
+                        ? canonicalBase.slice(canonicalBase.indexOf('@'))
+                        : `@${creatorName.replace(/\s+/g, '')}`;
+                      const thumbs = v?.thumbnail?.thumbnails || [];
+                      let thumbUrl =
+                        (Array.isArray(thumbs) && thumbs[thumbs.length - 1]?.url) ||
+                        `https://i.ytimg.com/vi/${vidId}/oar2.jpg`;
+                      if (thumbUrl.startsWith('//')) thumbUrl = `https:${thumbUrl}`;
+                      const avatarThumbs =
+                        v?.channelThumbnailSupportedRenderers?.channelThumbnailWithLinkRenderer
+                          ?.thumbnail?.thumbnails || [];
+                      let avatarUrl =
+                        (Array.isArray(avatarThumbs) && avatarThumbs[avatarThumbs.length - 1]?.url) ||
+                        '';
+                      if (avatarUrl.startsWith('//')) avatarUrl = `https:${avatarUrl}`;
+                      const viewsText =
+                        v?.shortViewCountText?.simpleText ||
+                        v?.viewCountText?.simpleText ||
+                        undefined;
+
+                      pushItem({
+                        videoId: vidId,
+                        title: titleText || `${topic} Short`,
+                        thumbnailUrl: thumbUrl,
+                        url: `https://www.youtube.com/shorts/${vidId}`,
+                        viewsText,
+                        platform: 'youtube',
+                        topic,
+                        creatorName,
+                        creatorHandle,
+                        creatorChannelId: browseId || undefined,
+                        creatorAvatarUrl: avatarUrl || undefined,
+                        creatorUrl: browseId
+                          ? `https://www.youtube.com/channel/${browseId}`
+                          : `https://www.youtube.com/${creatorHandle}`,
+                        isDiscovered: true,
+                      });
+                      ytTopicCount += 1;
+                    }
+                  } else if (obj.shortsLockupViewModel) {
+                    const vm = obj.shortsLockupViewModel;
+                    const vidId = String(
+                      vm?.onTap?.innertubeCommand?.reelWatchEndpoint?.videoId ||
+                        vm?.entityId?.replace(/^shorts-shelf-item-/, '') ||
+                        ''
+                    ).trim();
+                    const shortTitle = String(
+                      vm?.overlayMetadata?.primaryText?.content ||
+                        vm?.accessibilityText?.split(',')[0] ||
+                        `${topic} Short`
+                    ).trim();
+                    const viewsText = vm?.overlayMetadata?.secondaryText?.content || undefined;
+                    const thumbList = vm?.thumbnail?.sources || [];
+                    const thumb =
+                      (Array.isArray(thumbList) && thumbList[thumbList.length - 1]?.url) ||
+                      (vidId ? `https://i.ytimg.com/vi/${vidId}/oar2.jpg` : '');
+                    if (vidId && ytTopicCount < perTopicYtLimit) {
+                      const slug = shortTitle.replace(/[^a-zA-Z0-9]+/g, '').slice(0, 14) || 'clips';
+                      pushItem({
+                        videoId: vidId,
+                        title: shortTitle,
+                        thumbnailUrl: thumb,
+                        url: `https://www.youtube.com/shorts/${vidId}`,
+                        viewsText,
+                        platform: 'youtube',
+                        topic,
+                        creatorName: `${topic} Shorts`,
+                        creatorHandle: `@${slug.toLowerCase()}`,
+                        isDiscovered: true,
+                      });
+                      ytTopicCount += 1;
+                    }
+                  } else if (obj.reelItemRenderer) {
+                    const r = obj.reelItemRenderer;
+                    const vidId = String(
+                      r?.videoId || r?.navigationEndpoint?.reelWatchEndpoint?.videoId || ''
+                    ).trim();
+                    const shortTitle = String(r?.headline?.simpleText || `${topic} Short`).trim();
+                    const viewsText = r?.viewCountText?.simpleText || undefined;
+                    const thumbs = r?.thumbnail?.thumbnails || [];
+                    const thumb =
+                      (Array.isArray(thumbs) && thumbs[thumbs.length - 1]?.url) ||
+                      (vidId ? `https://i.ytimg.com/vi/${vidId}/oar2.jpg` : '');
+                    if (vidId && ytTopicCount < perTopicYtLimit) {
+                      const slug = shortTitle.replace(/[^a-zA-Z0-9]+/g, '').slice(0, 14) || 'clips';
+                      pushItem({
+                        videoId: vidId,
+                        title: shortTitle,
+                        thumbnailUrl: thumb,
+                        url: `https://www.youtube.com/shorts/${vidId}`,
+                        viewsText,
+                        platform: 'youtube',
+                        topic,
+                        creatorName: `${topic} Shorts`,
+                        creatorHandle: `@${slug.toLowerCase()}`,
+                        isDiscovered: true,
+                      });
+                      ytTopicCount += 1;
+                    }
+                  }
+
+                  for (const val of Object.values(obj)) {
+                    if (val && typeof val === 'object') walkYt(val, depth + 1);
+                  }
+                };
+                walkYt(initialData);
+              };
+
+              try {
+                await fetchYtSearch(
+                  `https://www.youtube.com/results?search_query=${encodeURIComponent(
+                    `${topic} #shorts`
+                  )}&sp=EgIQAQ%3D%3D`
+                );
+                if (ytTopicCount === 0) {
+                  await fetchYtSearch(
+                    `https://www.youtube.com/results?search_query=${encodeURIComponent(
+                      `${topic} shorts`
+                    )}`
+                  );
+                }
+                if (ytTopicCount === 0) {
+                  const ytDlp = await resolveShortsYtDlp();
+                  if (ytDlp.bin) {
+                    const { stdout } = await execFileAsync(
+                      ytDlp.bin,
+                      [
+                        ...ytDlp.prefixArgs,
+                        '--flat-playlist',
+                        '--dump-json',
+                        '--no-warnings',
+                        `ytsearch8:${topic} #shorts`,
+                      ],
+                      6500
+                    );
+                    for (const line of stdout.split('\n')) {
+                      if (!line.trim()) continue;
+                      try {
+                        const meta = JSON.parse(line) as {
+                          id?: string;
+                          title?: string;
+                          url?: string;
+                          uploader?: string;
+                          channel?: string;
+                          channel_id?: string;
+                          channel_url?: string;
+                          thumbnail?: string;
+                          view_count?: number;
+                        };
+                        const vidId = String(meta.id || '').trim();
+                        if (!vidId) continue;
+                        const creatorName = String(
+                          meta.channel || meta.uploader || `${topic} Shorts`
+                        ).trim();
+                        pushItem({
+                          videoId: vidId,
+                          title: String(meta.title || `${topic} Short`).trim(),
+                          thumbnailUrl:
+                            meta.thumbnail || `https://i.ytimg.com/vi/${vidId}/oar2.jpg`,
+                          url: `https://www.youtube.com/shorts/${vidId}`,
+                          viewsText: meta.view_count
+                            ? `${Number(meta.view_count).toLocaleString()} views`
+                            : undefined,
+                          platform: 'youtube',
+                          topic,
+                          creatorName,
+                          creatorHandle: `@${creatorName.replace(/\s+/g, '')}`,
+                          creatorChannelId: meta.channel_id || undefined,
+                          creatorUrl: meta.channel_url || undefined,
+                          isDiscovered: true,
+                        });
+                        ytTopicCount += 1;
+                      } catch {
+                        // ignore single line parse error
+                      }
+                    }
+                  }
+                }
+              } catch {
+                partialWarnings.push(`YouTube timeout for "${topic}"`);
+              }
+            })()
+          );
+        }
+
+        if (activePlatforms.includes('tiktok')) {
+          tasks.push(
+            (async () => {
+              try {
+                const wmRes = await fetch(
+                  `https://www.tikwm.com/api/feed/search?keywords=${encodeURIComponent(topic)}&count=12`,
+                  {
+                    headers: { 'User-Agent': ytHeaders['User-Agent'] },
+                    signal: AbortSignal.timeout(5500),
+                  }
+                );
+                if (!wmRes.ok) {
+                  partialWarnings.push(
+                    'TikTok search rate-limited from this network (add @handles or URLs directly)'
+                  );
+                  return;
+                }
+                const wmJson = (await wmRes.json()) as {
+                  data?: {
+                    videos?: Array<{
+                      video_id?: string;
+                      title?: string;
+                      cover?: string;
+                      origin_cover?: string;
+                      play?: string;
+                      hdplay?: string;
+                      play_count?: number;
+                      create_time?: number;
+                      author?: { nickname?: string; avatar?: string; unique_id?: string };
+                    }>;
+                  };
+                };
+                for (const v of wmJson?.data?.videos || []) {
+                  const vidId = String(v?.video_id || '').trim();
+                  if (!vidId) continue;
+                  const uniqueId = String(v.author?.unique_id || 'tiktokcreator').trim();
+                  const creatorName = String(v.author?.nickname || uniqueId).trim();
+                  const creatorHandle = `@${uniqueId}`;
+                  const vidUrl = `https://www.tiktok.com/@${uniqueId}/video/${vidId}`;
+                  const candMp4 = String(v.hdplay || v.play || '').trim();
+                  const resolvedMp4 = candMp4.startsWith('/') ? `https://www.tikwm.com${candMp4}` : candMp4;
+                  if (isSafePublicHttpUrl(resolvedMp4)) {
+                    shortsStreamUrlCache.set(vidUrl, {
+                      directUrl: resolvedMp4,
+                      expiresAt: Date.now() + 8 * 60 * 1000,
                     });
                   }
-                })
-              );
-            } catch {
-              partialWarnings.push(`Reddit discovery unavailable for "${topic}"`);
-            }
-          })()
-        );
-      }
+                  pushItem({
+                    videoId: vidId,
+                    title: String(v.title || `${topic} TikTok`).slice(0, 140),
+                    publishedAt: v.create_time
+                      ? new Date(v.create_time * 1000).toISOString()
+                      : undefined,
+                    thumbnailUrl: String(v.cover || v.origin_cover || v.author?.avatar || ''),
+                    url: vidUrl,
+                    streamUrl: `/api/shorts/stream?url=${encodeURIComponent(vidUrl)}`,
+                    embedUrl: /^\d+$/.test(vidId)
+                      ? `https://www.tiktok.com/embed/v2/${vidId}?autoplay=1`
+                      : undefined,
+                    viewsText: v.play_count ? `${Number(v.play_count).toLocaleString()} plays` : undefined,
+                    platform: 'tiktok',
+                    topic,
+                    creatorName,
+                    creatorHandle,
+                    creatorAvatarUrl: v.author?.avatar || undefined,
+                    creatorUrl: `https://www.tiktok.com/${creatorHandle}`,
+                    isDiscovered: true,
+                  });
+                }
+              } catch {
+                partialWarnings.push(`TikTok discovery unavailable for "${topic}"`);
+              }
+            })()
+          );
+        }
 
-      if (activePlatforms.includes('instagram')) {
-        tasks.push(
-          (async () => {
-            try {
-              const tagSlug = topic.toLowerCase().replace(/[^a-z0-9]/g, '');
-              if (!tagSlug) return;
-              const igRes = await fetch(`https://www.instagram.com/explore/tags/${tagSlug}/`, {
-                headers: {
-                  'User-Agent': ytHeaders['User-Agent'],
-                  'Accept-Language': 'en-US,en;q=0.9',
-                },
-                signal: AbortSignal.timeout(4500),
-              });
-              if (!igRes.ok) {
-                partialWarnings.push(
-                  'Instagram tag search requires login (add Reel URLs or @handles)'
+        if (activePlatforms.includes('reddit')) {
+          tasks.push(
+            (async () => {
+              try {
+                const subs = resolveRedditSubredditsForTopic(topic);
+                const urls =
+                  subs.length > 0
+                    ? subs.slice(0, 2).map((s) => `https://www.reddit.com/r/${encodeURIComponent(s)}/hot.json?limit=15`)
+                    : [`https://www.reddit.com/search.json?q=${encodeURIComponent(topic)}&sort=hot&t=week&limit=20`];
+
+                await Promise.all(
+                  urls.map(async (redditUrl) => {
+                    const rRes = await fetch(redditUrl, {
+                      headers: { 'User-Agent': 'OmniGrid/3.0 (Media Server)' },
+                      signal: AbortSignal.timeout(5500),
+                    });
+                    if (!rRes.ok) return;
+                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                    const data = (await rRes.json()) as { data?: { children?: Array<{ data?: any }> } };
+                    for (const child of data?.data?.children || []) {
+                      const post = child?.data;
+                      if (!post || post.over_18) continue;
+                      const fallbackUrl =
+                        post?.secure_media?.reddit_video?.fallback_url ||
+                        post?.media?.reddit_video?.fallback_url ||
+                        post?.preview?.reddit_video_preview?.fallback_url ||
+                        (typeof post?.url_overridden_by_dest === 'string' &&
+                        /\.(mp4|m4v|webm)(\?|$)/i.test(post.url_overridden_by_dest)
+                          ? post.url_overridden_by_dest
+                          : '');
+                      const cleanStream = String(fallbackUrl || '').replace(/&amp;/g, '&').trim();
+                      if (!cleanStream || !isSafePublicHttpUrl(cleanStream)) continue;
+                      const thumbRaw =
+                        post?.preview?.images?.[0]?.source?.url ||
+                        (typeof post?.thumbnail === 'string' && post.thumbnail.startsWith('http')
+                          ? post.thumbnail
+                          : '');
+                      const subredditName = String(post.subreddit || 'videos');
+                      const authorName = String(post.author || subredditName);
+                      pushItem({
+                        videoId: String(
+                          post.id || crypto.createHash('sha1').update(cleanStream).digest('hex').slice(0, 10)
+                        ),
+                        title: decodeXmlEntities(String(post.title || `${topic} Clip`)).slice(0, 140),
+                        publishedAt: post.created_utc
+                          ? new Date(Number(post.created_utc) * 1000).toISOString()
+                          : undefined,
+                        thumbnailUrl: String(thumbRaw).replace(/&amp;/g, '&'),
+                        url: `https://www.reddit.com${post.permalink || ''}`,
+                        streamUrl: cleanStream,
+                        viewsText:
+                          typeof post.score === 'number'
+                            ? `${post.score.toLocaleString()} upvotes`
+                            : undefined,
+                        platform: 'reddit',
+                        topic,
+                        creatorName: `u/${authorName}`,
+                        creatorHandle: `r/${subredditName}`,
+                        creatorUrl: `https://www.reddit.com/r/${subredditName}`,
+                        isDiscovered: true,
+                      });
+                    }
+                  })
                 );
-                return;
+              } catch {
+                partialWarnings.push(`Reddit discovery unavailable for "${topic}"`);
               }
-              const html = await igRes.text();
-              let igCount = 0;
-              for (const m of html.matchAll(/\/(?:reel|reels)\/([A-Za-z0-9_-]{6,20})/g)) {
-                const code = m[1];
-                if (!code) continue;
-                const reelUrl = `https://www.instagram.com/reel/${code}/`;
-                pushItem({
-                  videoId: code,
-                  title: `#${tagSlug} Reel`,
-                  thumbnailUrl: '',
-                  url: reelUrl,
-                  streamUrl: `/api/shorts/stream?url=${encodeURIComponent(reelUrl)}`,
-                  embedUrl: `https://www.instagram.com/reel/${code}/embed/?autoplay=1&muted=1`,
-                  platform: 'instagram',
-                  topic,
-                  creatorName: `#${tagSlug} Reels`,
-                  creatorHandle: `@${tagSlug}`,
-                  creatorUrl: `https://www.instagram.com/explore/tags/${tagSlug}/`,
-                  isDiscovered: true,
+            })()
+          );
+        }
+
+        if (activePlatforms.includes('instagram')) {
+          tasks.push(
+            (async () => {
+              try {
+                const tagSlug = topic.toLowerCase().replace(/[^a-z0-9]/g, '');
+                if (!tagSlug) return;
+                const igRes = await fetch(`https://www.instagram.com/explore/tags/${tagSlug}/`, {
+                  headers: {
+                    'User-Agent': ytHeaders['User-Agent'],
+                    'Accept-Language': 'en-US,en;q=0.9',
+                  },
+                  signal: AbortSignal.timeout(4000),
                 });
-                igCount += 1;
-                if (igCount >= 8) break;
+                if (!igRes.ok) {
+                  partialWarnings.push(
+                    'Instagram tag search requires login (add Reel URLs or @handles)'
+                  );
+                  return;
+                }
+                const html = await igRes.text();
+                let igCount = 0;
+                for (const m of html.matchAll(/\/(?:reel|reels)\/([A-Za-z0-9_-]{6,20})/g)) {
+                  const code = m[1];
+                  if (!code) continue;
+                  const reelUrl = `https://www.instagram.com/reel/${code}/`;
+                  pushItem({
+                    videoId: code,
+                    title: `#${tagSlug} Reel`,
+                    thumbnailUrl: '',
+                    url: reelUrl,
+                    streamUrl: `/api/shorts/stream?url=${encodeURIComponent(reelUrl)}`,
+                    embedUrl: `https://www.instagram.com/reel/${code}/embed/?autoplay=1&muted=1`,
+                    platform: 'instagram',
+                    topic,
+                    creatorName: `#${tagSlug} Reels`,
+                    creatorHandle: `@${tagSlug}`,
+                    creatorUrl: `https://www.instagram.com/explore/tags/${tagSlug}/`,
+                    isDiscovered: true,
+                  });
+                  igCount += 1;
+                  if (igCount >= 8) break;
+                }
+                if (igCount === 0) {
+                  partialWarnings.push('Instagram public tag search requires authentication; add direct Reel URLs or creators');
+                }
+              } catch {
+                partialWarnings.push('Instagram discovery unavailable (paste Reel URLs or @handles to add)');
               }
-              if (igCount === 0) {
-                partialWarnings.push('Instagram public tag search requires authentication; add direct Reel URLs or creators');
+            })()
+          );
+        }
+      }
+
+      await Promise.allSettled(tasks);
+
+      // Enrich any YouTube shortsLockupViewModel items lacking channelId with real author_name / author_url via fast oEmbed
+      const needsYtAuthor = collected
+        .filter((it) => it.platform === 'youtube' && !it.creatorChannelId && !it.creatorUrl)
+        .slice(0, 12);
+      if (needsYtAuthor.length > 0) {
+        await Promise.allSettled(
+          needsYtAuthor.map(async (item) => {
+            try {
+              const oeRes = await fetch(
+                `https://www.youtube.com/oembed?url=${encodeURIComponent(item.url)}&format=json`,
+                { signal: AbortSignal.timeout(2500) }
+              );
+              if (!oeRes.ok) return;
+              const oe = (await oeRes.json()) as {
+                author_name?: string;
+                author_url?: string;
+              };
+              if (oe.author_name) item.creatorName = oe.author_name;
+              if (oe.author_url) {
+                item.creatorUrl = oe.author_url;
+                const atIdx = oe.author_url.indexOf('@');
+                if (atIdx >= 0) {
+                  item.creatorHandle = oe.author_url.slice(atIdx);
+                } else if (oe.author_name) {
+                  item.creatorHandle = `@${oe.author_name.replace(/\s+/g, '')}`;
+                }
               }
             } catch {
-              partialWarnings.push('Instagram discovery unavailable (paste Reel URLs or @handles to add)');
+              // Keep existing attribution if oEmbed times out
             }
-          })()
+          })
         );
       }
-    }
 
-    await Promise.allSettled(tasks);
-
-    // Enrich any YouTube shortsLockupViewModel items lacking channelId with real author_name / author_url via fast oEmbed
-    const needsYtAuthor = collected
-      .filter((it) => it.platform === 'youtube' && !it.creatorChannelId && !it.creatorUrl)
-      .slice(0, 12);
-    if (needsYtAuthor.length > 0) {
-      await Promise.allSettled(
-        needsYtAuthor.map(async (item) => {
-          try {
-            const oeRes = await fetch(
-              `https://www.youtube.com/oembed?url=${encodeURIComponent(item.url)}&format=json`,
-              { signal: AbortSignal.timeout(2500) }
-            );
-            if (!oeRes.ok) return;
-            const oe = (await oeRes.json()) as {
-              author_name?: string;
-              author_url?: string;
-            };
-            if (oe.author_name) item.creatorName = oe.author_name;
-            if (oe.author_url) {
-              item.creatorUrl = oe.author_url;
-              const atIdx = oe.author_url.indexOf('@');
-              if (atIdx >= 0) {
-                item.creatorHandle = oe.author_url.slice(atIdx);
-              } else if (oe.author_name) {
-                item.creatorHandle = `@${oe.author_name.replace(/\s+/g, '')}`;
-              }
-            }
-          } catch {
-            // Keep existing attribution if oEmbed times out
-          }
-        })
-      );
-    }
-
-    // Interleave across platforms so YT, TikTok, Reddit, and Instagram blend smoothly
-    const byPlatform = new Map<string, DiscoveredShortServerItem[]>();
-    for (const item of collected) {
-      const list = byPlatform.get(item.platform) || [];
-      list.push(item);
-      byPlatform.set(item.platform, list);
-    }
-    const interleaved: DiscoveredShortServerItem[] = [];
-    const queues = Array.from(byPlatform.values());
-    while (interleaved.length < 64 && queues.some((q) => q.length > 0)) {
-      for (const q of queues) {
-        const next = q.shift();
-        if (next) interleaved.push(next);
-        if (interleaved.length >= 64) break;
+      // Interleave across both topics and platforms so every active subcategory + source appears evenly
+      const byBucket = new Map<string, DiscoveredShortServerItem[]>();
+      for (const item of collected) {
+        const bucketKey = `${item.topic.toLowerCase()}::${item.platform}`;
+        const list = byBucket.get(bucketKey) || [];
+        list.push(item);
+        byBucket.set(bucketKey, list);
       }
-    }
+      const interleaved: DiscoveredShortServerItem[] = [];
+      const queues = Array.from(byBucket.values());
+      while (interleaved.length < 72 && queues.some((q) => q.length > 0)) {
+        for (const q of queues) {
+          const next = q.shift();
+          if (next) interleaved.push(next);
+          if (interleaved.length >= 72) break;
+        }
+      }
 
-    const payload = {
-      ok: true,
-      topics: activeTopics,
-      platforms: activePlatforms,
-      items: interleaved,
-      sourcesUsed: Array.from(sourcesUsedSet),
-      partialWarnings: Array.from(new Set(partialWarnings)),
-      updatedAt: new Date().toISOString(),
-    };
+      const payload = {
+        ok: true,
+        topics: activeTopics,
+        platforms: activePlatforms,
+        items: interleaved,
+        sourcesUsed: Array.from(sourcesUsedSet),
+        partialWarnings: Array.from(new Set(partialWarnings)),
+        updatedAt: new Date().toISOString(),
+      };
 
-    if (interleaved.length > 0) {
-      ytChannelCache.set(cacheKey, { expiresAt: Date.now() + 4 * 60 * 1000, payload });
+      if (interleaved.length > 0) {
+        ytChannelCache.set(cacheKey, { expiresAt: Date.now() + 4 * 60 * 1000, payload });
+      }
+      res.json(payload);
+    } catch (err) {
+      res.json({
+        ok: false,
+        topics: activeTopics,
+        platforms: activePlatforms,
+        items: [],
+        sourcesUsed: [],
+        partialWarnings: [
+          err instanceof Error
+            ? `Discovery temporarily unavailable: ${err.message}`
+            : 'Discovery temporarily unavailable right now.',
+        ],
+        updatedAt: new Date().toISOString(),
+      });
     }
-    res.json(payload);
   });
 
   // Live TV: M3U / M3U8 IPTV Tuner Parser (Jellyfin-style channel list)

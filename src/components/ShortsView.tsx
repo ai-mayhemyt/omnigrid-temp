@@ -23,6 +23,7 @@ import {
   Info,
   Link2,
   Maximize2,
+  Minimize2,
   Pause,
   Play,
   Plus,
@@ -239,10 +240,11 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
   const [inspectSpecsItem, setInspectSpecsItem] = useState<MediaItem | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
 
-  // Vertical Snap Player state (always start muted=true on page load so browsers never block autoplay; unmuting persists for the session)
+  // Vertical Snap Player state (always start muted=true so browsers/iPadOS never block autoplay)
   const [activeIndex, setActiveIndex] = useState(0);
   const [muted, setMuted] = useState<boolean>(true);
   const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
+  const [desktopFullscreen, setDesktopFullscreen] = useState(false);
   const scrollRafRef = useRef<number | null>(null);
   const [pausedByTap, setPausedByTap] = useState(false);
   const [autoAdvance, setAutoAdvance] = useState<boolean>(() =>
@@ -365,8 +367,18 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
   const feedContainerRef = useRef<HTMLDivElement | null>(null);
   const slideRefs = useRef<Array<HTMLDivElement | null>>([]);
   const videoRefs = useRef<Array<HTMLVideoElement | null>>([]);
+  const iframeRefs = useRef<Array<HTMLIFrameElement | null>>([]);
   const touchStartYRef = useRef<number | null>(null);
   const hydratedPrefsSigRef = useRef<string>('');
+  const discoverReqIdRef = useRef<number>(0);
+
+  const isAppleTouchDevice = useMemo(() => {
+    if (typeof navigator === 'undefined') return false;
+    return (
+      /iPad|iPhone|iPod/i.test(navigator.userAgent || '') ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+    );
+  }, []);
 
   // Hydrate Shorts preferences when loaded from the server after initial mount
   useEffect(() => {
@@ -383,9 +395,6 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     }
     if (typeof shortsPreferences.autoAdvance === 'boolean') {
       setAutoAdvance(shortsPreferences.autoAdvance);
-    }
-    if (typeof shortsPreferences.muted === 'boolean') {
-      setMuted(shortsPreferences.muted);
     }
     if (
       shortsPreferences.playbackRate === 0.75 ||
@@ -494,8 +503,11 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
 
   const loadDiscoveredShorts = useCallback(
     async (refresh = false) => {
+      const reqId = ++discoverReqIdRef.current;
       if (!discoverEnabled) {
         setDiscoveredRaw([]);
+        setDiscoverWarnings([]);
+        setDiscoverLoading(false);
         return;
       }
       setDiscoverLoading(true);
@@ -506,12 +518,17 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
             discoverPlatforms.length > 0 ? discoverPlatforms : [...DISCOVER_DEFAULT_PLATFORMS],
           refresh,
         });
-        setDiscoveredRaw(Array.isArray(res.items) ? res.items : []);
+        if (reqId !== discoverReqIdRef.current) return;
+        const nextItems = Array.isArray(res.items) ? res.items : [];
+        setDiscoveredRaw(nextItems);
         setDiscoverWarnings(Array.isArray(res.partialWarnings) ? res.partialWarnings : []);
       } catch {
+        if (reqId !== discoverReqIdRef.current) return;
         setDiscoverWarnings(['Unable to reach multi-platform discovery feed right now.']);
       } finally {
-        setDiscoverLoading(false);
+        if (reqId === discoverReqIdRef.current) {
+          setDiscoverLoading(false);
+        }
       }
     },
     [discoverEnabled, discoverTopics, discoverPlatforms]
@@ -527,6 +544,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       setPausedByTap(false);
     } else {
       setMobileControlsOpen(false);
+      setDesktopFullscreen(false);
     }
   }, [activeTab, shortsLayout]);
 
@@ -1039,7 +1057,48 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     return () => window.clearTimeout(t);
   }, [activeTab, shortsLayout, filteredShorts, activeIndex]);
 
-  // Synchronize active video playback cleanly (handles both local clips and native TikTok/Instagram streams)
+  const sendYtCommand = useCallback((idx: number, func: string, args: unknown[] = []) => {
+    const win = iframeRefs.current[idx]?.contentWindow;
+    if (!win) return;
+    try {
+      win.postMessage(JSON.stringify({ event: 'command', func, args }), '*');
+    } catch {
+      // ignore cross-origin postMessage errors
+    }
+  }, []);
+
+  const toggleMuteShort = useCallback(
+    (targetIdx?: number) => {
+      const idx = typeof targetIdx === 'number' ? targetIdx : activeIndex;
+      setMuted((prev) => {
+        const nextMuted = !prev;
+        const vid = videoRefs.current[idx];
+        if (vid) {
+          vid.muted = nextMuted;
+          if (!pausedByTap && vid.paused) {
+            vid.play().catch(() => {});
+          }
+        }
+        sendYtCommand(idx, nextMuted ? 'mute' : 'unMute');
+        if (!pausedByTap) {
+          sendYtCommand(idx, 'playVideo');
+        }
+        return nextMuted;
+      });
+    },
+    [activeIndex, pausedByTap, sendYtCommand]
+  );
+
+  // On iPadOS / iOS, newly mounted YouTube iframes always start muted to guarantee uninterrupted autoplay
+  useEffect(() => {
+    if (!isAppleTouchDevice) return;
+    const active = filteredShorts[activeIndex];
+    if (active?.kind === 'online' && active.ytId) {
+      setMuted(true);
+    }
+  }, [activeIndex, filteredShorts, isAppleTouchDevice]);
+
+  // Synchronize active video & iframe playback cleanly (handles local clips, native TikTok/Reddit streams, and YT iframes)
   useEffect(() => {
     if (activeTab !== 'shorts' || shortsLayout !== 'feed') {
       videoRefs.current.forEach((v) => v?.pause());
@@ -1059,7 +1118,15 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
         v.pause();
       }
     });
-  }, [activeIndex, muted, pausedByTap, playbackRate, activeTab, shortsLayout, filteredShorts]);
+    const active = filteredShorts[activeIndex];
+    if (active?.kind === 'online' && active.ytId) {
+      sendYtCommand(activeIndex, pausedByTap ? 'pauseVideo' : 'playVideo');
+      sendYtCommand(activeIndex, 'setPlaybackRate', [playbackRate]);
+      if (!isAppleTouchDevice) {
+        sendYtCommand(activeIndex, muted ? 'mute' : 'unMute');
+      }
+    }
+  }, [activeIndex, muted, pausedByTap, playbackRate, activeTab, shortsLayout, filteredShorts, sendYtCommand, isAppleTouchDevice]);
 
   const cyclePlaybackRate = () => {
     const order: Array<0.75 | 1 | 1.5 | 2> = [1, 1.5, 2, 0.75];
@@ -1083,9 +1150,9 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     [filteredShorts.length]
   );
 
-  // Auto-advance YouTube Shorts embeds when enablejsapi reports playerState === 0 (ENDED)
+  // Listen to YouTube IFrame API events to keep autoplay rolling if cued/unstarted and auto-advance on end
   useEffect(() => {
-    if (activeTab !== 'shorts' || shortsLayout !== 'feed' || !autoAdvance) return;
+    if (activeTab !== 'shorts' || shortsLayout !== 'feed') return;
     const onMessage = (e: MessageEvent) => {
       if (
         typeof e.origin !== 'string' ||
@@ -1096,7 +1163,11 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       if (typeof e.data !== 'string' || !e.data.startsWith('{')) return;
       try {
         const parsed = JSON.parse(e.data) as { event?: string; info?: { playerState?: number } };
-        if (parsed?.info?.playerState === 0 && activeIndex < filteredShorts.length - 1) {
+        const state = parsed?.info?.playerState;
+        if ((state === -1 || state === 5) && !pausedByTap) {
+          sendYtCommand(activeIndex, 'mute');
+          sendYtCommand(activeIndex, 'playVideo');
+        } else if (state === 0 && autoAdvance && activeIndex < filteredShorts.length - 1) {
           scrollToSlide(activeIndex + 1);
         }
       } catch {
@@ -1105,7 +1176,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [activeTab, shortsLayout, autoAdvance, activeIndex, filteredShorts.length, scrollToSlide]);
+  }, [activeTab, shortsLayout, autoAdvance, pausedByTap, activeIndex, filteredShorts.length, scrollToSlide, sendYtCommand]);
 
   useEffect(() => {
     if (!lightboxImage) {
@@ -1140,7 +1211,9 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
     if (activeTab !== 'shorts' || shortsLayout !== 'feed' || filteredShorts.length === 0 || lightboxImage) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (e.key === 'ArrowDown') {
+      if (e.key === 'Escape' && desktopFullscreen) {
+        setDesktopFullscreen(false);
+      } else if (e.key === 'ArrowDown') {
         e.preventDefault();
         scrollToSlide(activeIndex + 1);
       } else if (e.key === 'ArrowUp') {
@@ -1433,7 +1506,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
   return (
     <div className="space-y-5 pb-6">
       {activeTab === 'shorts' && shortsLayout === 'feed' && mobileControlsOpen && (
-        <div className="flex items-center justify-between gap-2 rounded-xl border border-[#EC4899]/40 bg-[#EC4899]/10 px-3.5 py-2.5 md:hidden">
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-[#EC4899]/40 bg-[#EC4899]/10 px-3.5 py-2.5 lg:hidden">
           <span className="text-xs font-medium text-pink-100">
             Adjust sources, topics, or filters below
           </span>
@@ -1451,7 +1524,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       {/* Header Toolbar */}
       <div
         className={`${
-          isMobileFullscreenFeed ? 'hidden md:flex' : 'flex'
+          isMobileFullscreenFeed ? 'hidden lg:flex' : 'flex'
         } flex-col gap-3 lg:flex-row lg:items-center lg:justify-between`}
       >
         <div>
@@ -1538,6 +1611,18 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                     Grid
                   </button>
                 </div>
+
+                {shortsLayout === 'feed' && filteredShorts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setDesktopFullscreen(true)}
+                    title="Watch Shorts in Fullscreen Feed"
+                    className="hidden lg:inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#EC4899]/50 bg-[#EC4899]/15 px-3 text-xs font-semibold text-pink-200 hover:bg-[#EC4899] hover:text-white whitespace-nowrap shrink-0"
+                  >
+                    <Maximize2 size={13} />
+                    Fullscreen
+                  </button>
+                )}
 
                 <select
                   aria-label="Shorts Source Filter"
@@ -1753,7 +1838,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
 
       {/* Quick Online Short / TikTok / Reel Streamer & Multi-Platform Creator Sync Bar */}
       {activeTab === 'shorts' && (
-        <div className={`${isMobileFullscreenFeed ? 'hidden md:block' : 'block'} space-y-2.5`}>
+        <div className={`${isMobileFullscreenFeed ? 'hidden lg:block' : 'block'} space-y-2.5`}>
           <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
             <form
               onSubmit={(e) => void handleWatchDirectShortUrl(e)}
@@ -1945,9 +2030,18 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                     </button>
                   ))}
                 {discoverWarnings.length > 0 && (
-                  <span className="ml-auto text-[11px] text-[#94A3B8]">
-                    {discoverWarnings[0]}
-                  </span>
+                  <div className="ml-auto flex items-center gap-2 text-[11px] text-[#94A3B8]">
+                    <span>{discoverWarnings[0]}</span>
+                    {!discoverLoading && (
+                      <button
+                        type="button"
+                        onClick={() => void loadDiscoveredShorts(true)}
+                        className="rounded border border-[#1E293B] bg-[#0A0D14] px-2 py-0.5 text-[10px] font-semibold text-[#38BDF8] hover:border-[#38BDF8]"
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -2011,7 +2105,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       {(youtubeShortsCount > 0 || organizeNotice) && (
         <div
           className={`${
-            isMobileFullscreenFeed ? 'hidden md:flex' : 'flex'
+            isMobileFullscreenFeed ? 'hidden lg:flex' : 'flex'
           } flex-col justify-between gap-3 rounded-xl border border-[#EC4899]/35 bg-[#111622] px-4 py-3 sm:flex-row sm:items-center`}
         >
           <div className="min-w-0 space-y-0.5">
@@ -2082,12 +2176,12 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
             <div
               className={`${
                 isMobileFullscreenFeed
-                  ? 'fixed inset-x-0 top-0 bottom-[calc(3.75rem+env(safe-area-inset-bottom,0px))] z-30 flex flex-col items-center justify-center bg-[#05070B] px-6 text-center md:static md:inset-auto md:z-auto md:rounded-2xl md:border md:border-[#1E293B] md:bg-[#111622] md:py-16'
+                  ? 'fixed inset-x-0 top-0 bottom-[calc(3.75rem+env(safe-area-inset-bottom,0px))] z-30 flex flex-col items-center justify-center bg-[#05070B] px-6 text-center lg:static lg:inset-auto lg:z-auto lg:rounded-2xl lg:border lg:border-[#1E293B] lg:bg-[#111622] lg:py-16'
                   : 'flex flex-col items-center justify-center rounded-2xl border border-[#1E293B] bg-[#111622] px-6 py-16 text-center'
               }`}
             >
               {isMobileFullscreenFeed && (
-                <div className="absolute inset-x-0 top-0 flex items-center justify-between gap-2 px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 md:hidden">
+                <div className="absolute inset-x-0 top-0 flex items-center justify-between gap-2 px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 lg:hidden">
                   <span className="font-display text-sm font-bold text-white">Shorts</span>
                   <div className="flex items-center gap-2">
                     <button
@@ -2157,7 +2251,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                 <button
                   type="button"
                   onClick={() => setMobileControlsOpen(true)}
-                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] md:hidden"
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-[#1E293B] bg-[#0A0D14] px-4 py-2 text-xs font-medium text-[#F1F5F9] hover:bg-[#161D2D] lg:hidden"
                 >
                   <SlidersHorizontal size={15} />
                   Topics &amp; Filters
@@ -2173,17 +2267,23 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
               </div>
             </div>
           ) : shortsLayout === 'feed' ? (
-            /* Vertical 9:16 TikTok / YouTube Shorts Snap Player (Edge-to-Edge Fullscreen on Mobile) */
+            /* Vertical 9:16 TikTok / YouTube Shorts Snap Player (Edge-to-Edge Fullscreen on Mobile/Tablet & Optional Desktop Fullscreen) */
             <div
               className={
-                isMobileFullscreenFeed
-                  ? 'fixed inset-x-0 top-0 bottom-[calc(3.75rem+env(safe-area-inset-bottom,0px))] z-30 flex justify-center bg-black md:static md:inset-auto md:z-auto md:bg-transparent'
-                  : 'relative flex justify-center'
+                desktopFullscreen
+                  ? 'fixed inset-0 z-50 flex justify-center bg-black'
+                  : isMobileFullscreenFeed
+                    ? 'fixed inset-x-0 top-0 bottom-[calc(3.75rem+env(safe-area-inset-bottom,0px))] z-30 flex justify-center bg-black lg:static lg:inset-auto lg:z-auto lg:bg-transparent'
+                    : 'relative flex justify-center'
               }
             >
-              {/* Mobile Floating Social-App Top Bar (For You / Random / Filters / Grid) */}
-              {isMobileFullscreenFeed && (
-                <div className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/35 to-transparent px-3 pt-[max(0.625rem,env(safe-area-inset-top))] pb-6 md:hidden">
+              {/* Floating Social-App Top Bar (For You / Random / Unlisted / Auto / Grid / Controls or Exit Fullscreen) */}
+              {(isMobileFullscreenFeed || desktopFullscreen) && (
+                <div
+                  className={`pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/35 to-transparent px-3 pt-[max(0.625rem,env(safe-area-inset-top))] pb-6 ${
+                    desktopFullscreen ? 'flex' : 'flex lg:hidden'
+                  }`}
+                >
                   <div className="pointer-events-auto flex items-center gap-1 rounded-full border border-white/15 bg-black/55 p-1 backdrop-blur-md">
                     <button
                       type="button"
@@ -2251,19 +2351,34 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                     <button
                       type="button"
                       aria-label="Switch to Shorts Grid"
-                      onClick={() => setShortsLayout('grid')}
+                      onClick={() => {
+                        setDesktopFullscreen(false);
+                        setShortsLayout('grid');
+                      }}
                       className="flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md"
                     >
                       <Grid size={15} />
                     </button>
-                    <button
-                      type="button"
-                      aria-label="Shorts Controls & Topics"
-                      onClick={() => setMobileControlsOpen(true)}
-                      className="flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md"
-                    >
-                      <SlidersHorizontal size={15} />
-                    </button>
+                    {desktopFullscreen ? (
+                      <button
+                        type="button"
+                        aria-label="Exit Fullscreen Shorts"
+                        onClick={() => setDesktopFullscreen(false)}
+                        className="flex h-9 items-center gap-1 rounded-full border border-white/15 bg-black/65 px-3 text-xs font-semibold text-white backdrop-blur-md hover:bg-black/90"
+                      >
+                        <Minimize2 size={14} />
+                        <span>Exit</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        aria-label="Shorts Controls & Topics"
+                        onClick={() => setMobileControlsOpen(true)}
+                        className="flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md"
+                      >
+                        <SlidersHorizontal size={15} />
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -2272,9 +2387,11 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                 ref={feedContainerRef}
                 onScroll={handleFeedScroll}
                 className={
-                  isMobileFullscreenFeed
-                    ? 'h-full w-full snap-y snap-mandatory overflow-y-auto bg-black no-scrollbar md:h-[calc(100dvh-14.5rem)] md:min-h-[520px] md:max-w-2xl md:rounded-2xl md:border md:border-[#1E293B] md:bg-[#05070B]'
-                    : 'h-[calc(100dvh-13.5rem)] min-h-[420px] sm:h-[calc(100dvh-14.5rem)] sm:min-h-[520px] w-full max-w-2xl snap-y snap-mandatory overflow-y-auto rounded-2xl border border-[#1E293B] bg-[#05070B] no-scrollbar'
+                  desktopFullscreen
+                    ? 'h-full w-full snap-y snap-mandatory overflow-y-auto bg-black no-scrollbar'
+                    : isMobileFullscreenFeed
+                      ? 'h-full w-full snap-y snap-mandatory overflow-y-auto bg-black no-scrollbar lg:h-[calc(100dvh-11.5rem)] lg:min-h-[520px] lg:max-w-xl lg:bg-transparent'
+                      : 'h-[calc(100dvh-11.5rem)] min-h-[520px] w-full max-w-xl snap-y snap-mandatory overflow-y-auto bg-transparent no-scrollbar'
                 }
               >
                 {filteredShorts.map((entry, idx) => {
@@ -2311,29 +2428,75 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                           slideRefs.current[idx] = el;
                         }}
                         className={`relative flex h-full w-full snap-start snap-always items-center justify-center ${
-                          isMobileFullscreenFeed ? 'p-0 md:p-4' : 'p-1.5 sm:p-4'
+                          desktopFullscreen
+                            ? 'p-0 sm:p-2'
+                            : isMobileFullscreenFeed
+                              ? 'p-0 lg:p-2'
+                              : 'p-1.5 sm:p-2'
                         }`}
                       >
                         <div
                           className={`relative flex items-center justify-center overflow-hidden bg-black shadow-2xl ${
-                            isMobileFullscreenFeed
-                              ? 'h-full w-full md:aspect-[9/16] md:h-full md:max-h-full md:w-auto md:max-w-full md:rounded-2xl md:border md:border-[#1E293B]'
-                              : 'aspect-[9/16] h-full max-h-full w-auto max-w-full rounded-2xl border border-[#1E293B]'
+                            desktopFullscreen
+                              ? 'h-full w-full sm:aspect-[9/16] sm:h-full sm:max-h-full sm:w-auto sm:max-w-full sm:rounded-xl sm:border sm:border-[#1E293B]'
+                              : isMobileFullscreenFeed
+                                ? 'h-full w-full lg:aspect-[9/16] lg:h-full lg:max-h-full lg:w-auto lg:max-w-full lg:rounded-2xl lg:border lg:border-[#1E293B]'
+                                : 'aspect-[9/16] h-full max-h-full w-auto max-w-full rounded-2xl border border-[#1E293B]'
                           }`}
                         >
                           {isActive && ytId ? (
                             <iframe
-                              key={`${ytId}_${muted ? 'm' : 'u'}_${autoAdvance ? 'a' : 'l'}`}
+                              key={`${ytId}_${autoAdvance ? 'a' : 'l'}`}
+                              ref={(el) => {
+                                iframeRefs.current[idx] = el;
+                              }}
                               src={`https://www.youtube-nocookie.com/embed/${ytId}?autoplay=1${
                                 autoAdvance ? '' : `&loop=1&playlist=${ytId}`
-                              }&playsinline=1&rel=0&enablejsapi=1&mute=${muted ? 1 : 0}`}
+                              }&playsinline=1&rel=0&enablejsapi=1&mute=1${
+                                typeof window !== 'undefined'
+                                  ? `&origin=${encodeURIComponent(window.location.origin)}`
+                                  : ''
+                              }`}
                               title={entry.title}
                               onLoad={(e) => {
                                 try {
-                                  e.currentTarget.contentWindow?.postMessage(
+                                  const win = e.currentTarget.contentWindow;
+                                  win?.postMessage(
                                     JSON.stringify({ event: 'listening', id: ytId }),
                                     '*'
                                   );
+                                  win?.postMessage(
+                                    JSON.stringify({ event: 'command', func: 'mute', args: [] }),
+                                    '*'
+                                  );
+                                  if (!pausedByTap) {
+                                    win?.postMessage(
+                                      JSON.stringify({ event: 'command', func: 'playVideo', args: [] }),
+                                      '*'
+                                    );
+                                  }
+                                  if (playbackRate !== 1) {
+                                    win?.postMessage(
+                                      JSON.stringify({
+                                        event: 'command',
+                                        func: 'setPlaybackRate',
+                                        args: [playbackRate],
+                                      }),
+                                      '*'
+                                    );
+                                  }
+                                  if (!muted && !isAppleTouchDevice && !pausedByTap) {
+                                    window.setTimeout(() => {
+                                      win?.postMessage(
+                                        JSON.stringify({ event: 'command', func: 'unMute', args: [] }),
+                                        '*'
+                                      );
+                                      win?.postMessage(
+                                        JSON.stringify({ event: 'command', func: 'playVideo', args: [] }),
+                                        '*'
+                                      );
+                                    }, 160);
+                                  }
                                 } catch {
                                   // ignore cross-origin guard
                                 }
@@ -2386,7 +2549,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                             />
                           ) : isActive && entry.short.embedUrl ? (
                             <iframe
-                              key={`${entry.uid}_embed_${muted ? 'm' : 'u'}`}
+                              key={`${entry.uid}_embed`}
                               src={entry.short.embedUrl}
                               title={entry.title}
                               allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
@@ -2435,10 +2598,14 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setMuted(false);
+                                toggleMuteShort(idx);
                               }}
                               className={`absolute left-3 z-20 inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-white/20 bg-black/70 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-md hover:bg-black/90 ${
-                                isMobileFullscreenFeed ? 'top-14 md:top-3' : 'top-3'
+                                desktopFullscreen
+                                  ? 'top-14'
+                                  : isMobileFullscreenFeed
+                                    ? 'top-14 lg:top-3'
+                                    : 'top-3'
                               }`}
                             >
                               <VolumeX size={14} />
@@ -2543,7 +2710,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                           <div className="absolute right-2 bottom-4 flex flex-col items-center gap-2 sm:right-2.5 sm:gap-2.5">
                             <button
                               type="button"
-                              onClick={() => setMuted((m) => !m)}
+                              onClick={() => toggleMuteShort(idx)}
                               aria-label={muted ? 'Unmute' : 'Mute'}
                               className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/65 text-white backdrop-blur-md hover:bg-black/85"
                             >
@@ -2632,14 +2799,20 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                           slideRefs.current[idx] = el;
                         }}
                         className={`relative flex h-full w-full snap-start snap-always items-center justify-center ${
-                          isMobileFullscreenFeed ? 'p-0 md:p-4' : 'p-1.5 sm:p-4'
+                          desktopFullscreen
+                            ? 'p-0 sm:p-2'
+                            : isMobileFullscreenFeed
+                              ? 'p-0 lg:p-2'
+                              : 'p-1.5 sm:p-2'
                         }`}
                       >
                         <div
                           className={`relative flex items-center justify-center overflow-hidden bg-black shadow-2xl ${
-                            isMobileFullscreenFeed
-                              ? 'h-full w-full md:aspect-[9/16] md:h-full md:max-h-full md:w-auto md:max-w-full md:rounded-2xl md:border md:border-[#1E293B]'
-                              : 'aspect-[9/16] h-full max-h-full w-auto max-w-full rounded-2xl border border-[#1E293B]'
+                            desktopFullscreen
+                              ? 'h-full w-full sm:aspect-[9/16] sm:h-full sm:max-h-full sm:w-auto sm:max-w-full sm:rounded-xl sm:border sm:border-[#1E293B]'
+                              : isMobileFullscreenFeed
+                                ? 'h-full w-full lg:aspect-[9/16] lg:h-full lg:max-h-full lg:w-auto lg:max-w-full lg:rounded-2xl lg:border lg:border-[#1E293B]'
+                                : 'aspect-[9/16] h-full max-h-full w-auto max-w-full rounded-2xl border border-[#1E293B]'
                           }`}
                         >
                           <video
@@ -2687,10 +2860,14 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setMuted(false);
+                                toggleMuteShort(idx);
                               }}
                               className={`absolute left-3 z-20 inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-white/20 bg-black/70 px-3 py-1.5 text-xs font-semibold text-white backdrop-blur-md hover:bg-black/90 ${
-                                isMobileFullscreenFeed ? 'top-14 md:top-3' : 'top-3'
+                                desktopFullscreen
+                                  ? 'top-14'
+                                  : isMobileFullscreenFeed
+                                    ? 'top-14 lg:top-3'
+                                    : 'top-3'
                               }`}
                             >
                               <VolumeX size={14} />
@@ -2770,7 +2947,7 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
                         <div className="absolute right-2 bottom-4 flex flex-col items-center gap-2 sm:right-2.5 sm:gap-2.5">
                           <button
                             type="button"
-                            onClick={() => setMuted((m) => !m)}
+                            onClick={() => toggleMuteShort(idx)}
                             aria-label={muted ? 'Unmute' : 'Mute'}
                             className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md hover:bg-black/80"
                           >

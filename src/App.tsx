@@ -1148,28 +1148,30 @@ export default function App() {
       .then((srvChannels) => {
         if (cancelled || srvChannels.length === 0) return;
         setYoutubeChannels((prev) => {
-          const map = new Map<string, YouTubeChannel>();
+          const prevById = new Map<string, YouTubeChannel>();
           for (const ch of prev) {
-            map.set(ch.channelId, ch);
+            prevById.set(ch.channelId, ch);
           }
-          for (const srv of srvChannels) {
-            const existing = map.get(srv.channelId);
-            if (existing) {
-              map.set(srv.channelId, {
-                ...existing,
-                isFavorite: srv.isFavorite ?? existing.isFavorite,
-                isFollowing: srv.isFollowing ?? existing.isFollowing,
-                autoGrab: srv.autoGrab ?? existing.autoGrab,
-              });
-            } else {
-              map.set(srv.channelId, {
-                ...srv,
-                videos: srv.videos || [],
-                shorts: srv.shorts || [],
-              });
-            }
+          // Treat server channels list as authoritative so replaced/removed channels don't resurrect from stale localStorage
+          const next = srvChannels.map((srv) => {
+            const existing = prevById.get(srv.channelId);
+            return {
+              ...srv,
+              videos: srv.videos && srv.videos.length > 0 ? srv.videos : existing?.videos || [],
+              shorts: srv.shorts && srv.shorts.length > 0 ? srv.shorts : existing?.shorts || [],
+              liveStream: srv.liveStream ?? existing?.liveStream ?? null,
+              isLive: srv.isLive ?? existing?.isLive ?? false,
+              isFavorite: srv.isFavorite ?? existing?.isFavorite ?? false,
+              isFollowing: srv.isFollowing ?? existing?.isFollowing ?? true,
+              autoGrab: srv.autoGrab ?? existing?.autoGrab ?? false,
+            };
+          });
+          try {
+            localStorage.setItem(STORAGE_KEYS.YOUTUBE_CHANNELS, JSON.stringify(next));
+          } catch {
+            // ignore storage errors
           }
-          return Array.from(map.values());
+          return next;
         });
       })
       .catch(() => {});
@@ -1499,6 +1501,44 @@ export default function App() {
     await syncLiveTvSources(next.liveTvM3uUrl, next.liveTvEpgUrl);
   };
 
+  const persistYouTubeChannelsImmediate = useCallback((next: YouTubeChannel[]) => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.YOUTUBE_CHANNELS, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+    void syncServerYouTubeChannels(next);
+  }, []);
+
+  const persistYouTubeOverridesImmediate = useCallback(
+    (patch: {
+      ytFolderChannelOverrides?: Record<string, string>;
+      ytVideoChannelOverrides?: Record<string, string>;
+    }) => {
+      try {
+        if (patch.ytFolderChannelOverrides) {
+          localStorage.setItem(
+            STORAGE_KEYS.YT_FOLDER_OVERRIDES,
+            JSON.stringify(patch.ytFolderChannelOverrides)
+          );
+        }
+        if (patch.ytVideoChannelOverrides) {
+          localStorage.setItem(
+            STORAGE_KEYS.YT_VIDEO_OVERRIDES,
+            JSON.stringify(patch.ytVideoChannelOverrides)
+          );
+        }
+      } catch {
+        // ignore storage errors
+      }
+      void saveServerConfig({
+        skipScan: true,
+        ...patch,
+      }).catch(() => {});
+    },
+    []
+  );
+
   const handleAssignFolderYouTubeChannel = useCallback(
     (folderName: string, channelId: string | null) => {
       const key = folderName.trim().toLowerCase();
@@ -1510,10 +1550,11 @@ export default function App() {
         } else {
           next[key] = channelId;
         }
+        persistYouTubeOverridesImmediate({ ytFolderChannelOverrides: next });
         return next;
       });
     },
-    []
+    [persistYouTubeOverridesImmediate]
   );
 
   const handleAssignVideoYouTubeChannel = useCallback(
@@ -1526,10 +1567,11 @@ export default function App() {
         } else {
           next[videoId] = channelId;
         }
+        persistYouTubeOverridesImmediate({ ytVideoChannelOverrides: next });
         return next;
       });
     },
-    []
+    [persistYouTubeOverridesImmediate]
   );
 
   const handleAssignManyVideosYouTubeChannel = useCallback(
@@ -1545,10 +1587,11 @@ export default function App() {
             next[videoId] = channelId;
           }
         }
+        persistYouTubeOverridesImmediate({ ytVideoChannelOverrides: next });
         return next;
       });
     },
-    []
+    [persistYouTubeOverridesImmediate]
   );
 
   const effectiveYoutubeFolderHint =
@@ -1809,42 +1852,48 @@ export default function App() {
     );
   }, []);
 
-  const handleAddYouTubeChannel = useCallback((channel: YouTubeChannel) => {
-    setYoutubeChannels((prev) => {
-      const existing = prev.find((c) => c.channelId === channel.channelId);
-      const merged: YouTubeChannel = {
-        ...channel,
-        isFavorite: channel.isFavorite ?? existing?.isFavorite ?? false,
-        isFollowing: channel.isFollowing ?? existing?.isFollowing ?? true,
-        autoGrab: channel.autoGrab ?? existing?.autoGrab ?? false,
-      };
-      const next = [merged, ...prev.filter((c) => c.channelId !== channel.channelId)];
-      void syncServerYouTubeChannels(next);
-      return next;
-    });
-  }, []);
+  const handleAddYouTubeChannel = useCallback(
+    (channel: YouTubeChannel) => {
+      setYoutubeChannels((prev) => {
+        const existing = prev.find((c) => c.channelId === channel.channelId);
+        const merged: YouTubeChannel = {
+          ...channel,
+          isFavorite: channel.isFavorite ?? existing?.isFavorite ?? false,
+          isFollowing: channel.isFollowing ?? existing?.isFollowing ?? true,
+          autoGrab: channel.autoGrab ?? existing?.autoGrab ?? false,
+        };
+        const next = [merged, ...prev.filter((c) => c.channelId !== channel.channelId)];
+        persistYouTubeChannelsImmediate(next);
+        return next;
+      });
+    },
+    [persistYouTubeChannelsImmediate]
+  );
 
   const handleUpdateYouTubeChannel = useCallback(
     (channelId: string, patch: Partial<YouTubeChannel>) => {
       setYoutubeChannels((prev) => {
         const next = prev.map((c) => (c.channelId === channelId ? { ...c, ...patch } : c));
-        void syncServerYouTubeChannels(next);
+        persistYouTubeChannelsImmediate(next);
         return next;
       });
     },
-    []
+    [persistYouTubeChannelsImmediate]
   );
 
-  const handleRemoveYouTubeChannel = useCallback((channelId: string) => {
-    setYoutubeChannels((prev) => {
-      const next = prev.filter((c) => c.channelId !== channelId);
-      void syncServerYouTubeChannels(next);
-      return next;
-    });
-  }, []);
+  const handleRemoveYouTubeChannel = useCallback(
+    (channelId: string) => {
+      setYoutubeChannels((prev) => {
+        const next = prev.filter((c) => c.channelId !== channelId);
+        persistYouTubeChannelsImmediate(next);
+        return next;
+      });
+    },
+    [persistYouTubeChannelsImmediate]
+  );
 
   const handleReplaceYouTubeChannel = useCallback(
-    (oldChannelId: string, newChannel: YouTubeChannel) => {
+    (oldChannelId: string, newChannel: YouTubeChannel, associatedFolderNames: string[] = []) => {
       setYoutubeChannels((prev) => {
         const prevCh = prev.find((c) => c.channelId === oldChannelId);
         const existingTarget = prev.find((c) => c.channelId === newChannel.channelId);
@@ -1858,7 +1907,7 @@ export default function App() {
           merged,
           ...prev.filter((c) => c.channelId !== oldChannelId && c.channelId !== newChannel.channelId),
         ];
-        void syncServerYouTubeChannels(next);
+        persistYouTubeChannelsImmediate(next);
         return next;
       });
       setYtFolderChannelOverrides((prev) => {
@@ -1866,6 +1915,11 @@ export default function App() {
         for (const [k, v] of Object.entries(next)) {
           if (v === oldChannelId) next[k] = newChannel.channelId;
         }
+        for (const folderName of associatedFolderNames) {
+          const k = folderName.trim().toLowerCase();
+          if (k) next[k] = newChannel.channelId;
+        }
+        persistYouTubeOverridesImmediate({ ytFolderChannelOverrides: next });
         return next;
       });
       setYtVideoChannelOverrides((prev) => {
@@ -1873,37 +1927,41 @@ export default function App() {
         for (const [k, v] of Object.entries(next)) {
           if (v === oldChannelId) next[k] = newChannel.channelId;
         }
+        persistYouTubeOverridesImmediate({ ytVideoChannelOverrides: next });
         return next;
       });
     },
-    []
+    [persistYouTubeChannelsImmediate, persistYouTubeOverridesImmediate]
   );
 
-  const handleRefreshYouTubeChannel = useCallback(async (channel: YouTubeChannel) => {
-    try {
-      const res = await fetch(
-        `/api/youtube/channel?q=${encodeURIComponent(channel.url)}&refresh=1`
-      );
-      if (!res.ok) return;
-      const updated = (await res.json()) as YouTubeChannel;
-      setYoutubeChannels((prev) => {
-        const next = prev.map((c) =>
-          c.channelId === updated.channelId
-            ? {
-                ...updated,
-                isFavorite: c.isFavorite,
-                isFollowing: c.isFollowing,
-                autoGrab: c.autoGrab,
-              }
-            : c
+  const handleRefreshYouTubeChannel = useCallback(
+    async (channel: YouTubeChannel) => {
+      try {
+        const res = await fetch(
+          `/api/youtube/channel?q=${encodeURIComponent(channel.url || channel.channelId)}&refresh=1`
         );
-        void syncServerYouTubeChannels(next);
-        return next;
-      });
-    } catch {
-      // Ignore refresh error
-    }
-  }, []);
+        if (!res.ok) return;
+        const updated = (await res.json()) as YouTubeChannel;
+        setYoutubeChannels((prev) => {
+          const next = prev.map((c) =>
+            c.channelId === updated.channelId
+              ? {
+                  ...updated,
+                  isFavorite: c.isFavorite,
+                  isFollowing: c.isFollowing,
+                  autoGrab: c.autoGrab,
+                }
+              : c
+          );
+          persistYouTubeChannelsImmediate(next);
+          return next;
+        });
+      } catch {
+        // Ignore refresh error
+      }
+    },
+    [persistYouTubeChannelsImmediate]
+  );
 
   const youtubeSourceShortsCount = useMemo(
     () => shortsAndGalleryItems.filter((i) => i.sourceLibrary === 'youtube').length,

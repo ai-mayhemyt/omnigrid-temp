@@ -50,6 +50,7 @@ import {
   matchFolderToChannel,
   normalizeChannelToken,
   rankChannelsForQuery,
+  resolveFolderMatchedChannel,
   resolveVideoChannel as resolveVideoChannelStrict,
 } from '../utils/youtubeChannelMatching';
 import { MediaArtwork } from './MediaArtwork';
@@ -63,7 +64,11 @@ interface YouTubeViewProps {
   connectedServer: BridgeVerifyResponse | null;
   onAddChannel: (channel: YouTubeChannel) => void;
   onUpdateChannel?: (channelId: string, patch: Partial<YouTubeChannel>) => void;
-  onReplaceChannel?: (oldChannelId: string, newChannel: YouTubeChannel) => void;
+  onReplaceChannel?: (
+    oldChannelId: string,
+    newChannel: YouTubeChannel,
+    associatedFolderNames?: string[]
+  ) => void;
   onRemoveChannel: (channelId: string) => void;
   onRefreshChannel: (channel: YouTubeChannel) => Promise<void>;
   onGoToSettings: () => void;
@@ -271,18 +276,16 @@ export const YouTubeView: React.FC<YouTubeViewProps> = React.memo(({
   const folderChannelPairs = useMemo(() => {
     const matchedChannelIds = new Set<string>();
     const pairs = folderGroups.map((group) => {
-      const folderKey = group.channelName.trim().toLowerCase();
-      const overrideId = folderChannelOverrides[folderKey];
-      let matched: YouTubeChannel | undefined;
-      if (overrideId === '__unlinked__') {
-        matched = undefined;
-      } else if (overrideId) {
-        matched = channelById.get(overrideId) || matchFolderToChannel(group.channelName, channels);
-      } else {
-        matched = matchFolderToChannel(group.channelName, channels);
-      }
+      const { channel: matched, isManualOverride } = resolveFolderMatchedChannel(
+        group.channelName,
+        {
+          channels,
+          channelById,
+          folderChannelOverrides,
+        }
+      );
       if (matched) matchedChannelIds.add(matched.channelId);
-      return { group, channel: matched || null, isManualOverride: Boolean(overrideId) };
+      return { group, channel: matched || null, isManualOverride };
     });
     const extraFollowedChannels = channels.filter((c) => !matchedChannelIds.has(c.channelId));
     return { pairs, extraFollowedChannels };
@@ -306,9 +309,16 @@ export const YouTubeView: React.FC<YouTubeViewProps> = React.memo(({
       videoChannelOverrides,
     });
 
-  // Automatically enrich newly discovered YouTube folder subfolders with real YouTube channel data
+  // Automatically hydrate any missing manually overridden channel IDs, plus enrich unlinked folder subfolders
   useEffect(() => {
     let cancelled = false;
+    const missingOverrideIds = Array.from(
+      new Set(
+        Object.values(folderChannelOverrides)
+          .filter((id) => Boolean(id) && id !== '__unlinked__' && !channelById.has(id))
+      )
+    ).filter((id) => !attemptedFolderSyncRef.current.has(`id:${id}`));
+
     const missing = folderGroups.filter((g) => {
       const lower = g.channelName.trim().toLowerCase();
       if (GENERIC_FOLDER_NAMES.has(lower)) return false;
@@ -317,10 +327,25 @@ export const YouTubeView: React.FC<YouTubeViewProps> = React.memo(({
       return !matchFolderToChannel(g.channelName, channels);
     });
 
-    if (missing.length === 0) return;
+    if (missingOverrideIds.length === 0 && missing.length === 0) return;
 
     const enrichNext = async () => {
       setIsSyncingFolders(true);
+      for (const overrideId of missingOverrideIds.slice(0, 6)) {
+        if (cancelled) break;
+        attemptedFolderSyncRef.current.add(`id:${overrideId}`);
+        try {
+          const res = await fetch(
+            `/api/youtube/channel?q=${encodeURIComponent(overrideId)}`
+          );
+          if (res.ok && !cancelled) {
+            const ch = (await res.json()) as YouTubeChannel;
+            onAddChannel(ch);
+          }
+        } catch {
+          // Keep override ID pinned until channel data is reachable
+        }
+      }
       for (const group of missing.slice(0, 6)) {
         if (cancelled) break;
         const lower = group.channelName.trim().toLowerCase();
@@ -344,7 +369,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = React.memo(({
     return () => {
       cancelled = true;
     };
-  }, [folderGroups, channels, folderChannelOverrides, onAddChannel]);
+  }, [folderGroups, channels, channelById, folderChannelOverrides, onAddChannel]);
 
   const selectedChannel = useMemo(
     () => channels.find((c) => c.channelId === selectedChannelId) || null,
@@ -516,6 +541,11 @@ export const YouTubeView: React.FC<YouTubeViewProps> = React.memo(({
     );
   }, [selectedChannel, folderChannelPairs]);
 
+  const getAssociatedFolderNamesForChannel = (channelId: string): string[] =>
+    folderChannelPairs.pairs
+      .filter((p) => p.channel?.channelId === channelId)
+      .map((p) => p.group.channelName);
+
   const openLinkModal = (
     target:
       | { kind: 'folder'; folderName: string; currentChannelId?: string | null }
@@ -527,6 +557,15 @@ export const YouTubeView: React.FC<YouTubeViewProps> = React.memo(({
     setLinkError(null);
     setYtSearchResults([]);
     setLinkingTarget(target);
+    const autoSearchQuery =
+      target.kind === 'channel'
+        ? target.channel.title
+        : target.kind === 'folder' && !GENERIC_FOLDER_NAMES.has(target.folderName.trim().toLowerCase())
+          ? target.folderName
+          : '';
+    if (autoSearchQuery) {
+      void handleSearchYouTubeMatches(autoSearchQuery);
+    }
   };
 
   const applyChannelLink = (channelId: string | null) => {
@@ -535,6 +574,20 @@ export const YouTubeView: React.FC<YouTubeViewProps> = React.memo(({
       onAssignFolderChannel?.(linkingTarget.folderName, channelId);
       if (channelId && channelId !== '__unlinked__') {
         setSelectedFolderOnly(null);
+        if (
+          selectedChannelId &&
+          (selectedChannelId === linkingTarget.currentChannelId ||
+            selectedChannelFolderName?.trim().toLowerCase() ===
+              linkingTarget.folderName.trim().toLowerCase())
+        ) {
+          setSelectedChannelId(channelId);
+        }
+      } else if (
+        channelId === '__unlinked__' &&
+        selectedChannelId &&
+        selectedChannelId === linkingTarget.currentChannelId
+      ) {
+        setSelectedChannelId(null);
       }
     } else if (linkingTarget.kind === 'video') {
       onAssignVideoChannel?.(linkingTarget.item.id, channelId);
@@ -550,7 +603,8 @@ export const YouTubeView: React.FC<YouTubeViewProps> = React.memo(({
     } else if (linkingTarget.kind === 'channel' && channelId) {
       const targetCh = channelById.get(channelId);
       if (targetCh) {
-        onReplaceChannel?.(linkingTarget.channel.channelId, targetCh);
+        const linkedFolders = getAssociatedFolderNamesForChannel(linkingTarget.channel.channelId);
+        onReplaceChannel?.(linkingTarget.channel.channelId, targetCh, linkedFolders);
         if (selectedChannelId === linkingTarget.channel.channelId) {
           setSelectedChannelId(targetCh.channelId);
         }
@@ -570,7 +624,7 @@ export const YouTubeView: React.FC<YouTubeViewProps> = React.memo(({
     try {
       const matches = await searchYouTubeChannels(clean);
       setYtSearchResults(matches);
-      if (matches.length === 0) {
+      if (matches.length === 0 && !overrideQuery) {
         setLinkError('No matching YouTube channels found. Try pasting the exact UC... Channel ID or @handle.');
       }
     } catch (err) {
@@ -593,7 +647,8 @@ export const YouTubeView: React.FC<YouTubeViewProps> = React.memo(({
       }
       const ch: YouTubeChannel = { ...(data as YouTubeChannel), isFollowing: true };
       if (linkingTarget.kind === 'channel') {
-        onReplaceChannel?.(linkingTarget.channel.channelId, ch);
+        const linkedFolders = getAssociatedFolderNamesForChannel(linkingTarget.channel.channelId);
+        onReplaceChannel?.(linkingTarget.channel.channelId, ch, linkedFolders);
         if (selectedChannelId === linkingTarget.channel.channelId) {
           setSelectedChannelId(ch.channelId);
         }
@@ -673,7 +728,9 @@ export const YouTubeView: React.FC<YouTubeViewProps> = React.memo(({
     setIsSyncingFolders(true);
     setAddError(null);
     for (const group of folderGroups) {
-      if (GENERIC_FOLDER_NAMES.has(group.channelName.trim().toLowerCase())) continue;
+      const lower = group.channelName.trim().toLowerCase();
+      if (GENERIC_FOLDER_NAMES.has(lower)) continue;
+      if (folderChannelOverrides[lower]) continue;
       try {
         const res = await fetch(
           `/api/youtube/channel?q=${encodeURIComponent(group.channelName)}&refresh=1`

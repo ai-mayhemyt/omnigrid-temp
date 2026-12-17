@@ -1611,12 +1611,20 @@ export async function fetchDiscoveredShorts(options: {
   if (options.refresh) {
     params.set('refresh', '1');
   }
-  const res = await fetch(`/api/shorts/discover?${params.toString()}`);
-  const data = (await res.json().catch(() => ({}))) as ShortsDiscoverResponse & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error || `Could not discover Shorts (${res.status})`);
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId = controller ? window.setTimeout(() => controller.abort(), 16000) : null;
+  try {
+    const res = await fetch(`/api/shorts/discover?${params.toString()}`, {
+      signal: controller?.signal,
+    });
+    const data = (await res.json().catch(() => ({}))) as ShortsDiscoverResponse & { error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || `Could not discover Shorts (${res.status})`);
+    }
+    return data;
+  } finally {
+    if (timeoutId !== null) window.clearTimeout(timeoutId);
   }
-  return data;
 }
 
 export async function fetchDiscoverShorts(
