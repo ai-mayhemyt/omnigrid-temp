@@ -1640,4 +1640,49 @@ export async function fetchDiscoverShorts(
   return Array.isArray(res.items) ? res.items : [];
 }
 
+export interface ShortsStreamCapabilities {
+  ytDlpAvailable: boolean;
+  command?: string;
+  source?: string;
+  customPath?: string;
+  bridgeConfigured?: boolean;
+  checkedCount?: number;
+}
+
+export async function fetchShortsStreamCapabilities(
+  refresh = false
+): Promise<ShortsStreamCapabilities> {
+  try {
+    const res = await fetch(`/api/shorts/capabilities${refresh ? '?refresh=1' : ''}`);
+    if (!res.ok) return { ytDlpAvailable: false };
+    const data = (await res.json()) as Partial<ShortsStreamCapabilities>;
+    return {
+      ytDlpAvailable: Boolean(data.ytDlpAvailable),
+      command: data.command,
+      source: data.source,
+      customPath: data.customPath,
+      bridgeConfigured: Boolean(data.bridgeConfigured),
+      checkedCount: data.checkedCount,
+    };
+  } catch {
+    return { ytDlpAvailable: false };
+  }
+}
+
+export async function warmShortDirectStream(
+  url: string
+): Promise<{ ready: boolean; streamUrl?: string }> {
+  try {
+    const res = await fetch(`/api/shorts/warm-stream?url=${encodeURIComponent(url.trim())}`);
+    if (!res.ok) return { ready: false };
+    const data = (await res.json()) as { ready?: boolean; streamUrl?: string };
+    return {
+      ready: Boolean(data.ready),
+      streamUrl: data.ready ? data.streamUrl : undefined,
+    };
+  } catch {
+    return { ready: false };
+  }
+}
+
 

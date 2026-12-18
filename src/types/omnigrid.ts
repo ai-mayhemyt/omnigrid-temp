@@ -376,6 +376,7 @@ export interface ServerDirectoryConfig {
       orderMode?: 'algorithm' | 'random' | 'latest';
       autoAdvance?: boolean;
       muted?: boolean;
+      soundPrefSetByUser?: boolean;
       playbackRate?: 0.75 | 1 | 1.5 | 2;
       likedIds?: string[];
       viewedAtMap?: Record<string, number>;
@@ -392,6 +393,7 @@ export interface ServerDirectoryConfig {
   };
   ytFolderChannelOverrides?: Record<string, string>;
   ytVideoChannelOverrides?: Record<string, string>;
+  ytDlpPath?: string;
   transcoding?: TranscodingConfig;
   plugins?: PluginConfig[];
   radioStations?: RadioStation[];
@@ -1335,6 +1337,7 @@ export interface ShortsFeedVideo {
   url: string;
   streamUrl?: string;
   embedUrl?: string;
+  embedDisabled?: boolean;
   viewsText?: string;
   platform: 'youtube' | 'tiktok' | 'instagram' | 'reddit' | 'vimeo' | 'rss' | string;
 }
@@ -1370,6 +1373,7 @@ export interface ShortsDiscoverResponse {
   items: DiscoveredShortItem[];
   sourcesUsed: string[];
   partialWarnings?: string[];
+  ytDlpAvailable?: boolean;
   updatedAt: string;
 }
 
