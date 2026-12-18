@@ -2645,6 +2645,14 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
     });
   });
 
+  let updateApplyInProgress = false;
+
+  const extractGitHubRepoSlug = (remoteUrl: string): string | null => {
+    const clean = String(remoteUrl || '').trim();
+    const m = clean.match(/github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i);
+    return m ? m[1] : null;
+  };
+
   const runShellCommand = (
     cmd: string,
     args: string[],
@@ -2655,18 +2663,28 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
       let stdout = '';
       let stderr = '';
       let settled = false;
+      const useDetached = process.platform !== 'win32';
       const child = spawn(cmd, args, {
         cwd: process.cwd(),
         env: customEnv || process.env,
         windowsHide: true,
+        detached: useDetached,
       });
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         try {
-          child.kill('SIGTERM');
+          if (useDetached && child.pid) {
+            process.kill(-child.pid, 'SIGTERM');
+          } else {
+            child.kill('SIGTERM');
+          }
         } catch {
-          // ignore
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // ignore
+          }
         }
         resolve({ ok: false, code: null, output: `${stdout}\n${stderr}\nCommand timed out.`.trim() });
       }, timeoutMs);
@@ -2694,211 +2712,270 @@ export function registerOmniGridMegaRoutes(ctx: FeatureRoutesContext) {
     });
 
   app.post('/api/server/updates/apply', async (req: Request, res: Response) => {
-    const body = (req.body || {}) as { preferredChannel?: string; repo?: string };
-    const channel: 'release' | 'nightly' =
-      body.preferredChannel === 'nightly' ? 'nightly' : 'release';
-    const steps: Array<{ label: string; ok: boolean; detail: string }> = [];
-
-    const gitDir = path.join(process.cwd(), '.git');
-    if (!fs.existsSync(gitDir)) {
-      res.json({
+    if (updateApplyInProgress) {
+      res.status(409).json({
         ok: false,
         applied: false,
         restartRequired: false,
-        message:
-          'No .git repository detected in this installation. Clone via Git to enable 1-click self-updates.',
-        steps: [
-          {
-            label: 'Check Git installation',
-            ok: false,
-            detail: 'This instance is not running from a git clone.',
-          },
-        ],
+        message: 'Another update is already running. Please wait for it to finish.',
+        steps: [],
       });
       return;
     }
-
-    // Snapshot persistent config & secrets outside the repo before git/build operations
-    const persistentConfigPath = path.join(DATA_DIR, 'omnigrid-config.json');
-    const persistentPreUpdatePath = path.join(DATA_DIR, 'omnigrid-config.pre-update.json');
-    let preUpdateConfigSnapshot: Record<string, unknown> | null = null;
+    updateApplyInProgress = true;
     try {
-      if (fs.existsSync(persistentConfigPath)) {
-        const parsed = JSON.parse(fs.readFileSync(persistentConfigPath, 'utf8')) as unknown;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          preUpdateConfigSnapshot = parsed as Record<string, unknown>;
-          writeJsonAtomic(persistentPreUpdatePath, preUpdateConfigSnapshot);
-        }
-      } else {
-        const live = loadServerConfig();
-        if (live && typeof live === 'object') {
-          preUpdateConfigSnapshot = live as Record<string, unknown>;
-          writeJsonAtomic(persistentPreUpdatePath, preUpdateConfigSnapshot);
-        }
-      }
-    } catch {
-      // Non-fatal pre-update backup read error
-    }
+      const body = (req.body || {}) as { preferredChannel?: string; repo?: string };
+      const channel: 'release' | 'nightly' =
+        body.preferredChannel === 'nightly' ? 'nightly' : 'release';
+      const steps: Array<{ label: string; ok: boolean; detail: string }> = [];
 
-    if (body.repo) {
-      const clean = String(body.repo).trim();
-      if (/^[A-Za-z0-9_.-]{1,60}\/[A-Za-z0-9_.-]{1,80}$/.test(clean)) {
-        megaState.updateRepo = clean;
-      }
-    }
-    megaState.updateChannel = channel;
-    persistMegaState();
-
-    const fetchRes = await runShellCommand('git', ['fetch', '--tags', 'origin'], 60_000);
-    steps.push({
-      label: 'Fetch latest tags & commits',
-      ok: fetchRes.ok,
-      detail: fetchRes.output.slice(0, 300) || (fetchRes.ok ? 'Fetched origin' : 'Fetch failed'),
-    });
-    if (!fetchRes.ok) {
-      res.json({
-        ok: false,
-        applied: false,
-        restartRequired: false,
-        message: 'Could not reach git remote origin to fetch updates.',
-        steps,
-      });
-      return;
-    }
-
-    let checkoutRes: { ok: boolean; code: number | null; output: string };
-    if (channel === 'nightly') {
-      const coMain = await runShellCommand('git', ['checkout', 'main'], 30_000);
-      const pullMain = coMain.ok
-        ? await runShellCommand('git', ['pull', '--ff-only', 'origin', 'main'], 60_000)
-        : coMain;
-      checkoutRes = pullMain;
-      steps.push({
-        label: 'Update main branch (Nightly)',
-        ok: pullMain.ok,
-        detail: pullMain.output.slice(0, 300) || 'Updated main branch',
-      });
-    } else {
-      const tagLookup = await runShellCommand('git', ['describe', '--tags', '--abbrev=0', 'origin/main'], 20_000);
-      const targetTag = tagLookup.ok ? tagLookup.output.trim().split(/\s+/)[0] : '';
-      if (!targetTag || !/^[A-Za-z0-9._-]+$/.test(targetTag)) {
-        const pullMain = await runShellCommand('git', ['pull', '--ff-only', 'origin', 'main'], 60_000);
-        checkoutRes = pullMain;
-        steps.push({
-          label: 'Update to latest commit (no release tags found)',
-          ok: pullMain.ok,
-          detail: pullMain.output.slice(0, 300) || 'Updated branch',
+      const gitDir = path.join(process.cwd(), '.git');
+      if (!fs.existsSync(gitDir)) {
+        res.json({
+          ok: false,
+          applied: false,
+          restartRequired: false,
+          message:
+            'No .git repository detected in this installation. Clone via Git to enable 1-click self-updates.',
+          steps: [
+            {
+              label: 'Check Git installation',
+              ok: false,
+              detail: 'This instance is not running from a git clone.',
+            },
+          ],
         });
-      } else {
-        const coTag = await runShellCommand('git', ['checkout', targetTag], 30_000);
-        checkoutRes = coTag;
-        steps.push({
-          label: `Checkout release ${targetTag}`,
-          ok: coTag.ok,
-          detail: coTag.output.slice(0, 300) || `Checked out ${targetTag}`,
-        });
+        return;
       }
-    }
 
-    if (!checkoutRes.ok) {
-      res.json({
-        ok: false,
-        applied: false,
-        restartRequired: false,
-        message: 'Git update stopped because of local uncommitted changes or branch conflict.',
-        steps,
-      });
-      return;
-    }
-
-    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    // When running under systemd/production (NODE_ENV=production), npm install prunes devDependencies
-    // like vite-plugin-pwa and breaks `vite build` with ERR_MODULE_NOT_FOUND. Strip NODE_ENV for install/build.
-    const buildEnv: NodeJS.ProcessEnv = { ...process.env };
-    delete buildEnv.NODE_ENV;
-    delete buildEnv.npm_config_production;
-    delete buildEnv.NPM_CONFIG_PRODUCTION;
-
-    const installRes = await runShellCommand(
-      npmCmd,
-      ['install', '--include=dev', '--no-audit', '--no-fund'],
-      240_000,
-      buildEnv
-    );
-    steps.push({
-      label: 'Install dependencies',
-      ok: installRes.ok,
-      detail: installRes.ok ? 'Dependencies synced' : installRes.output.slice(0, 600),
-    });
-    if (!installRes.ok) {
-      res.json({
-        ok: false,
-        applied: false,
-        restartRequired: false,
-        message: 'npm install failed while updating.',
-        steps,
-      });
-      return;
-    }
-
-    const buildRes = await runShellCommand(npmCmd, ['run', 'build'], 240_000, buildEnv);
-    steps.push({
-      label: 'Rebuild OmniGrid production bundle',
-      ok: buildRes.ok,
-      detail: buildRes.ok
-        ? 'Production build succeeded'
-        : buildRes.output.length > 700
-          ? `${buildRes.output.slice(0, 420)}\n...\n${buildRes.output.slice(-260)}`
-          : buildRes.output,
-    });
-
-    // Verify persistent config & MediaGrabber keys survived git/build untouched
-    if (preUpdateConfigSnapshot) {
+      // Snapshot persistent config & secrets outside the repo before git/build operations
+      const persistentConfigPath = path.join(DATA_DIR, 'omnigrid-config.json');
+      const persistentPreUpdatePath = path.join(DATA_DIR, 'omnigrid-config.pre-update.json');
+      let preUpdateConfigSnapshot: Record<string, unknown> | null = null;
       try {
-        let needsRestore = !fs.existsSync(persistentConfigPath);
-        if (!needsRestore) {
-          const afterRaw = JSON.parse(fs.readFileSync(persistentConfigPath, 'utf8')) as Record<string, unknown>;
-          const prevToken = String(preUpdateConfigSnapshot.bridgeToken || '').trim();
-          const afterToken = String(afterRaw?.bridgeToken || '').trim();
-          if (prevToken && !afterToken) {
-            needsRestore = true;
+        if (fs.existsSync(persistentConfigPath)) {
+          const parsed = JSON.parse(fs.readFileSync(persistentConfigPath, 'utf8')) as unknown;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            preUpdateConfigSnapshot = parsed as Record<string, unknown>;
+            writeJsonAtomic(persistentPreUpdatePath, preUpdateConfigSnapshot);
+          }
+        } else {
+          const live = loadServerConfig();
+          if (live && typeof live === 'object') {
+            preUpdateConfigSnapshot = live as Record<string, unknown>;
+            writeJsonAtomic(persistentPreUpdatePath, preUpdateConfigSnapshot);
           }
         }
-        if (needsRestore) {
-          writeJsonAtomic(persistentConfigPath, preUpdateConfigSnapshot);
-          steps.push({
-            label: 'Restore preserved config & MediaGrabber keys',
-            ok: true,
-            detail: `Restored persistent config at ${persistentConfigPath}`,
-          });
-        } else {
-          steps.push({
-            label: 'Verify persistent config & MediaGrabber keys',
-            ok: true,
-            detail: `Preserved ${persistentConfigPath}`,
-          });
-        }
       } catch {
-        try {
-          writeJsonAtomic(persistentConfigPath, preUpdateConfigSnapshot);
-        } catch {
-          // ignore
+        // Non-fatal pre-update backup read error
+      }
+
+      if (body.repo) {
+        const clean = String(body.repo).trim();
+        if (/^[A-Za-z0-9_.-]{1,60}\/[A-Za-z0-9_.-]{1,80}$/.test(clean)) {
+          megaState.updateRepo = clean;
         }
       }
+      megaState.updateChannel = channel;
+      persistMegaState();
+
+      const targetRepo = megaState.updateRepo || DEFAULT_MEGA_STATE.updateRepo;
+      const originUrlRes = await runShellCommand('git', ['remote', 'get-url', 'origin'], 10_000);
+      const originSlug = originUrlRes.ok ? extractGitHubRepoSlug(originUrlRes.output) : null;
+      const usingCustomRepo = Boolean(
+        originSlug && targetRepo && originSlug.toLowerCase() !== targetRepo.toLowerCase()
+      );
+      const remoteTarget = usingCustomRepo
+        ? `https://github.com/${targetRepo}.git`
+        : 'origin';
+
+      const fetchArgs =
+        channel === 'nightly' || usingCustomRepo
+          ? ['fetch', '--tags', remoteTarget, 'main']
+          : ['fetch', '--tags', remoteTarget];
+      const fetchRes = await runShellCommand('git', fetchArgs, 60_000);
+      steps.push({
+        label: usingCustomRepo
+          ? `Fetch latest tags & commits (${targetRepo})`
+          : 'Fetch latest tags & commits',
+        ok: fetchRes.ok,
+        detail:
+          fetchRes.output.slice(0, 300) ||
+          (fetchRes.ok ? `Fetched ${usingCustomRepo ? targetRepo : 'origin'}` : 'Fetch failed'),
+      });
+      if (!fetchRes.ok) {
+        res.json({
+          ok: false,
+          applied: false,
+          restartRequired: false,
+          message: usingCustomRepo
+            ? `Could not reach https://github.com/${targetRepo}.git to fetch updates.`
+            : 'Could not reach git remote origin to fetch updates.',
+          steps,
+        });
+        return;
+      }
+
+      let checkoutRes: { ok: boolean; code: number | null; output: string };
+      if (channel === 'nightly') {
+        const coMain = await runShellCommand('git', ['checkout', 'main'], 30_000);
+        const pullMain = coMain.ok
+          ? await runShellCommand('git', ['merge', '--ff-only', 'FETCH_HEAD'], 60_000)
+          : coMain;
+        checkoutRes = pullMain;
+        steps.push({
+          label: usingCustomRepo
+            ? `Update main branch from ${targetRepo} (Nightly)`
+            : 'Update main branch (Nightly)',
+          ok: pullMain.ok,
+          detail: pullMain.output.slice(0, 300) || 'Updated main branch',
+        });
+      } else {
+        const tagRef = usingCustomRepo ? 'FETCH_HEAD' : 'origin/main';
+        const tagLookup = await runShellCommand(
+          'git',
+          ['describe', '--tags', '--abbrev=0', tagRef],
+          20_000
+        );
+        const targetTag = tagLookup.ok ? tagLookup.output.trim().split(/\s+/)[0] : '';
+        if (!targetTag || !/^[A-Za-z0-9._-]+$/.test(targetTag)) {
+          const pullMain = await runShellCommand('git', ['merge', '--ff-only', 'FETCH_HEAD'], 60_000);
+          checkoutRes = pullMain;
+          steps.push({
+            label: 'Update to latest commit (no release tags found)',
+            ok: pullMain.ok,
+            detail: pullMain.output.slice(0, 300) || 'Updated branch',
+          });
+        } else {
+          const coTag = await runShellCommand('git', ['checkout', targetTag], 30_000);
+          checkoutRes = coTag;
+          steps.push({
+            label: `Checkout release ${targetTag}`,
+            ok: coTag.ok,
+            detail: coTag.output.slice(0, 300) || `Checked out ${targetTag}`,
+          });
+        }
+      }
+
+      if (!checkoutRes.ok) {
+        res.json({
+          ok: false,
+          applied: false,
+          restartRequired: false,
+          message: usingCustomRepo
+            ? `Git update from ${targetRepo} stopped (local changes or diverged history). If switching to a separate repo, run: git remote set-url origin https://github.com/${targetRepo}.git && git fetch origin`
+            : 'Git update stopped because of local uncommitted changes or branch conflict.',
+          steps,
+        });
+        return;
+      }
+
+      const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+      // When running under systemd/production (NODE_ENV=production), npm install prunes devDependencies
+      // like vite-plugin-pwa and breaks `vite build` with ERR_MODULE_NOT_FOUND. Strip NODE_ENV for install/build.
+      const buildEnv: NodeJS.ProcessEnv = { ...process.env };
+      delete buildEnv.NODE_ENV;
+      delete buildEnv.npm_config_production;
+      delete buildEnv.NPM_CONFIG_PRODUCTION;
+
+      const installRes = await runShellCommand(
+        npmCmd,
+        ['install', '--include=dev', '--no-audit', '--no-fund'],
+        240_000,
+        buildEnv
+      );
+      steps.push({
+        label: 'Install dependencies',
+        ok: installRes.ok,
+        detail: installRes.ok ? 'Dependencies synced' : installRes.output.slice(0, 600),
+      });
+      if (!installRes.ok) {
+        res.json({
+          ok: false,
+          applied: false,
+          restartRequired: false,
+          message: 'npm install failed while updating.',
+          steps,
+        });
+        return;
+      }
+
+      let buildRes = await runShellCommand(npmCmd, ['run', 'build'], 240_000, buildEnv);
+      let bypassedViteLock = false;
+      if (
+        !buildRes.ok &&
+        /--bypass-lock|scanCommandLocks|another Vite build process/i.test(buildRes.output)
+      ) {
+        bypassedViteLock = true;
+        buildRes = await runShellCommand(
+          npmCmd,
+          ['run', 'build', '--', '--bypass-lock'],
+          240_000,
+          buildEnv
+        );
+      }
+      steps.push({
+        label: 'Rebuild OmniGrid production bundle',
+        ok: buildRes.ok,
+        detail: buildRes.ok
+          ? bypassedViteLock
+            ? 'Production build succeeded (bypassed stale Vite build lock)'
+            : 'Production build succeeded'
+          : buildRes.output.length > 700
+            ? `${buildRes.output.slice(0, 420)}\n...\n${buildRes.output.slice(-260)}`
+            : buildRes.output,
+      });
+
+      // Verify persistent config & MediaGrabber keys survived git/build untouched
+      if (preUpdateConfigSnapshot) {
+        try {
+          let needsRestore = !fs.existsSync(persistentConfigPath);
+          if (!needsRestore) {
+            const afterRaw = JSON.parse(fs.readFileSync(persistentConfigPath, 'utf8')) as Record<string, unknown>;
+            const prevToken = String(preUpdateConfigSnapshot.bridgeToken || '').trim();
+            const afterToken = String(afterRaw?.bridgeToken || '').trim();
+            if (prevToken && !afterToken) {
+              needsRestore = true;
+            }
+          }
+          if (needsRestore) {
+            writeJsonAtomic(persistentConfigPath, preUpdateConfigSnapshot);
+            steps.push({
+              label: 'Restore preserved config & MediaGrabber keys',
+              ok: true,
+              detail: `Restored persistent config at ${persistentConfigPath}`,
+            });
+          } else {
+            steps.push({
+              label: 'Verify persistent config & MediaGrabber keys',
+              ok: true,
+              detail: `Preserved ${persistentConfigPath}`,
+            });
+          }
+        } catch {
+          try {
+            writeJsonAtomic(persistentConfigPath, preUpdateConfigSnapshot);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      const revRes = await runShellCommand('git', ['rev-parse', '--short', 'HEAD'], 10_000);
+      const newCommit = revRes.ok ? revRes.output.trim() : undefined;
+
+      res.json({
+        ok: buildRes.ok,
+        applied: buildRes.ok,
+        restartRequired: buildRes.ok,
+        newCommit,
+        message: buildRes.ok
+          ? 'Update built cleanly! Restart your OmniGrid service (or systemd/PM2 process) and click Refresh PWA App.'
+          : 'Production build failed during update. Review steps below.',
+        steps,
+      });
+    } finally {
+      updateApplyInProgress = false;
     }
-
-    const revRes = await runShellCommand('git', ['rev-parse', '--short', 'HEAD'], 10_000);
-    const newCommit = revRes.ok ? revRes.output.trim() : undefined;
-
-    res.json({
-      ok: buildRes.ok,
-      applied: buildRes.ok,
-      restartRequired: buildRes.ok,
-      newCommit,
-      message: buildRes.ok
-        ? 'Update built cleanly! Restart your OmniGrid service (or systemd/PM2 process) and click Refresh PWA App.'
-        : 'Production build failed during update. Review steps below.',
-      steps,
-    });
   });
 }

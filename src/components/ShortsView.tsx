@@ -710,9 +710,13 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
       if (refresh) {
         setYtDlpFeedback(
           caps.ytDlpAvailable
-            ? `Detected yt-dlp (${caps.command || 'ready'})`
-            : `Not found (checked ${caps.checkedCount ?? 0} paths)`
+            ? `Detected yt-dlp ${caps.version ? `v${caps.version} ` : ''}(${caps.command || 'ready'})`
+            : caps.customPathError
+              ? caps.customPathError
+              : `Not found (checked ${caps.checkedCount ?? 0} paths${caps.serverUser ? ` as ${caps.serverUser}` : ''})`
         );
+      } else if (!caps.ytDlpAvailable && caps.customPathError) {
+        setYtDlpFeedback(caps.customPathError);
       }
     } finally {
       setYtDlpChecking(false);
@@ -732,9 +736,9 @@ export const ShortsView: React.FC<ShortsViewProps> = React.memo(({
         setYtDlpAvailable(Boolean(caps.ytDlpAvailable));
         setYtDlpFeedback(
           caps.ytDlpAvailable
-            ? `Saved & detected (${caps.command || 'yt-dlp'})`
+            ? `Saved & detected ${caps.version ? `v${caps.version} ` : ''}(${caps.command || 'yt-dlp'})`
             : cleaned
-              ? 'Path saved, but yt-dlp did not respond there.'
+              ? caps.customPathError || 'Path saved, but yt-dlp did not respond there.'
               : 'Cleared custom path. Re-scanned default locations.'
         );
       } catch (err) {

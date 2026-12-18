@@ -83,7 +83,7 @@ Environment=NODE_ENV=production
 Environment=PORT=${PORT}
 Environment=HOME=${SERVICE_HOME}
 Environment=OMNIGRID_DATA_DIR=${DATA_DIR}
-Environment=PATH=${BIN_DIR}:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=${BIN_DIR}:${SERVICE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=${EXEC_CMD}
 Restart=always
 RestartSec=3

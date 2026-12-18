@@ -1062,25 +1062,73 @@ async function startServer() {
     prefixArgs: string[];
     command: string | null;
     source: string | null;
+    version: string | null;
+    customPathError: string | null;
     checkedCount: number;
   } | null = null;
+
+  function buildYtDlpEnv(extraBin?: string): NodeJS.ProcessEnv {
+    const sep = process.platform === 'win32' ? ';' : ':';
+    const extraDirs: string[] = [];
+    if (extraBin && path.isAbsolute(extraBin)) {
+      extraDirs.push(path.dirname(extraBin));
+    }
+    const home = os.homedir();
+    if (process.platform !== 'win32') {
+      if (home) {
+        extraDirs.push(path.join(home, '.local/bin'));
+      }
+      extraDirs.push('/usr/local/bin', '/usr/bin', '/bin', '/snap/bin');
+    }
+    const existing = String(process.env.PATH || '')
+      .split(sep)
+      .filter(Boolean);
+    const merged = Array.from(new Set([...extraDirs.filter(Boolean), ...existing]));
+    return {
+      ...process.env,
+      HOME: process.env.HOME || home,
+      PATH: merged.join(sep),
+    };
+  }
+
+  function normalizeCustomBinPath(raw: string): string {
+    const trimmed = String(raw || '')
+      .trim()
+      .replace(/^["']+|["']+$/g, '')
+      .trim();
+    if (!trimmed) return '';
+    if (trimmed === '~') return os.homedir();
+    if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+      return path.join(os.homedir(), trimmed.slice(2));
+    }
+    return trimmed;
+  }
+
   async function resolveShortsYtDlp(forceRefresh = false): Promise<{
     bin: string | null;
     prefixArgs: string[];
     command: string | null;
     source: string | null;
+    version: string | null;
+    customPathError: string | null;
     checkedCount: number;
   }> {
-    if (!forceRefresh && cachedShortsYtDlp && Date.now() - cachedShortsYtDlp.checkedAt < 60_000) {
+    const positiveTtlMs = 10 * 60_000;
+    const negativeTtlMs = 60_000;
+    if (
+      !forceRefresh &&
+      cachedShortsYtDlp &&
+      Date.now() - cachedShortsYtDlp.checkedAt < (cachedShortsYtDlp.bin ? positiveTtlMs : negativeTtlMs)
+    ) {
       return cachedShortsYtDlp;
     }
     let cfgPath = '';
     try {
-      cfgPath = String(loadServerConfig().ytDlpPath || '').trim();
+      cfgPath = normalizeCustomBinPath(loadServerConfig().ytDlpPath || '');
     } catch {
       cfgPath = '';
     }
-    const envBin = String(process.env.YTDLP_PATH || '').trim();
+    const envBin = normalizeCustomBinPath(process.env.YTDLP_PATH || '');
     const candidates: Array<{ bin: string; prefixArgs: string[]; label: string; source: string }> = [];
     const seen = new Set<string>();
     const addCand = (bin: string, prefixArgs: string[] = [], source = 'path', label?: string) => {
@@ -1095,7 +1143,17 @@ async function startServer() {
       });
     };
 
-    if (cfgPath) addCand(cfgPath, [], 'config');
+    if (cfgPath) {
+      addCand(cfgPath, [], 'config');
+      try {
+        if (fs.existsSync(cfgPath) && fs.statSync(cfgPath).isDirectory()) {
+          addCand(path.join(cfgPath, 'yt-dlp'), [], 'config');
+          addCand(path.join(cfgPath, 'bin', 'yt-dlp'), [], 'config');
+        }
+      } catch {
+        // handled during probe
+      }
+    }
     if (envBin) addCand(envBin, [], 'env');
     addCand('yt-dlp', [], 'path');
     addCand('/usr/local/bin/yt-dlp', [], 'system');
@@ -1107,7 +1165,7 @@ async function startServer() {
 
     if (process.platform !== 'win32') {
       try {
-        const sh = await execFileAsync('sh', ['-lc', 'command -v yt-dlp || true'], 3500);
+        const sh = await execFileAsync('sh', ['-lc', 'command -v yt-dlp || true'], 3500, buildYtDlpEnv(cfgPath));
         const found = sh.stdout.trim().split(/\r?\n/)[0]?.trim();
         if (found) addCand(found, [], 'shell');
       } catch {
@@ -1115,7 +1173,7 @@ async function startServer() {
       }
     } else {
       try {
-        const wh = await execFileAsync('where', ['yt-dlp'], 3500);
+        const wh = await execFileAsync('where', ['yt-dlp'], 3500, buildYtDlpEnv(cfgPath));
         for (const line of wh.stdout.split(/\r?\n/)) {
           const p = line.trim();
           if (p) addCand(p, [], 'where');
@@ -1200,23 +1258,84 @@ async function startServer() {
     addCand('python3', ['-m', 'yt_dlp'], 'python');
     addCand('/usr/bin/python3', ['-m', 'yt_dlp'], 'python');
 
+    let customPathError: string | null = null;
     for (const c of candidates) {
-      if (c.bin.startsWith('/') && !fs.existsSync(c.bin)) continue;
+      const isCustom = c.source === 'config';
+      const isAbs = path.isAbsolute(c.bin);
+      if (isAbs) {
+        let stat: fs.Stats | null = null;
+        try {
+          stat = fs.statSync(c.bin);
+        } catch (err) {
+          if (isCustom && !customPathError) {
+            const e = err as NodeJS.ErrnoException;
+            customPathError =
+              e.code === 'EACCES'
+                ? `Permission denied reading ${c.bin}`
+                : `File not found from server process: ${c.bin}`;
+          }
+          continue;
+        }
+        if (stat.isDirectory()) {
+          if (isCustom && !customPathError) {
+            customPathError = `${c.bin} is a directory (point directly to the yt-dlp file)`;
+          }
+          continue;
+        }
+        if (process.platform !== 'win32') {
+          try {
+            fs.accessSync(c.bin, fs.constants.X_OK);
+          } catch {
+            if (isCustom && !customPathError) {
+              customPathError = `Not executable (run: chmod +x ${c.bin})`;
+            }
+            continue;
+          }
+        }
+      }
+      const timeoutMs = isCustom || c.source === 'env' ? 25_000 : 20_000;
       try {
-        const res = await execFileAsync(c.bin, [...c.prefixArgs, '--version'], 8000);
-        if (res.stdout.trim()) {
+        const res = await execFileAsync(
+          c.bin,
+          [...c.prefixArgs, '--version'],
+          timeoutMs,
+          buildYtDlpEnv(c.bin)
+        );
+        const ver = (res.stdout || res.stderr || '').trim().split(/\r?\n/)[0]?.trim() || '';
+        if (ver) {
           cachedShortsYtDlp = {
             checkedAt: Date.now(),
             bin: c.bin,
             prefixArgs: c.prefixArgs,
             command: c.label,
             source: c.source,
+            version: ver,
+            customPathError: null,
             checkedCount: candidates.length,
           };
           return cachedShortsYtDlp;
         }
-      } catch {
-        // try next
+        if (isCustom && !customPathError) {
+          customPathError = `${c.bin} exited cleanly but printed no version`;
+        }
+      } catch (err) {
+        if (isCustom) {
+          const e = err as NodeJS.ErrnoException & { killed?: boolean; stderr?: string };
+          const stderrMsg = String(e.stderr || '').trim().split(/\r?\n/).slice(-1)[0]?.trim() || '';
+          const detail = e.killed
+            ? `Timed out after ${Math.round(timeoutMs / 1000)}s running --version`
+            : e.code === 'EACCES'
+              ? `Permission denied executing ${c.bin}`
+              : e.code === 'ENOENT'
+                ? `Missing binary or interpreter in shebang (${e.message})`
+                : e.code === 'ENOEXEC'
+                  ? `Invalid executable format (${c.bin})`
+                  : stderrMsg
+                    ? `${stderrMsg}`
+                    : `${e.code || 'Error'}: ${e.message}`;
+          customPathError = detail.slice(0, 220);
+          console.warn(`[yt-dlp] custom path failed (${c.bin}): ${customPathError}`);
+        }
       }
     }
     cachedShortsYtDlp = {
@@ -1225,6 +1344,8 @@ async function startServer() {
       prefixArgs: [],
       command: null,
       source: null,
+      version: null,
+      customPathError,
       checkedCount: candidates.length,
     };
     return cachedShortsYtDlp;
@@ -1461,7 +1582,8 @@ async function startServer() {
               '--dump-single-json',
               rawUrl,
             ],
-            16000
+            35000,
+            buildYtDlpEnv(ytDlp.bin)
           );
           const trimmed = stdout.trim();
           if (trimmed) {
@@ -1502,7 +1624,8 @@ async function startServer() {
                 '-g',
                 rawUrl,
               ],
-              15000
+              30000,
+              buildYtDlpEnv(ytDlp.bin)
             );
             const firstLine = stdout
               .split(/\r?\n/)
@@ -1537,11 +1660,20 @@ async function startServer() {
     const force = String(req.query.refresh || '') === '1';
     const ytDlp = await resolveShortsYtDlp(force);
     const cfg = loadServerConfig();
+    let serverUser: string | undefined;
+    try {
+      serverUser = os.userInfo().username;
+    } catch {
+      serverUser = process.env.USER || undefined;
+    }
     res.json({
       ytDlpAvailable: Boolean(ytDlp.bin),
       command: ytDlp.command || undefined,
       source: ytDlp.source || undefined,
+      version: ytDlp.version || undefined,
       customPath: cfg.ytDlpPath || undefined,
+      customPathError: ytDlp.customPathError || undefined,
+      serverUser,
       bridgeConfigured: Boolean(cfg.bridgeUrl && cfg.bridgeToken),
       checkedCount: ytDlp.checkedCount,
     });
@@ -6303,12 +6435,28 @@ async function startServer() {
   }
 
   // FFmpeg / FFprobe Cross-Platform Binary Detector
-  function execFileAsync(bin: string, args: string[], timeoutMs = 6000): Promise<{ stdout: string; stderr: string }> {
+  function execFileAsync(
+    bin: string,
+    args: string[],
+    timeoutMs = 6000,
+    envOverride?: NodeJS.ProcessEnv
+  ): Promise<{ stdout: string; stderr: string }> {
     return new Promise((resolve, reject) => {
-      execFile(bin, args, { timeout: timeoutMs }, (err, stdout, stderr) => {
-        if (err) reject(err);
-        else resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
-      });
+      execFile(
+        bin,
+        args,
+        { timeout: timeoutMs, env: envOverride || process.env },
+        (err, stdout, stderr) => {
+          if (err) {
+            const enriched = err as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
+            if (!enriched.stderr && stderr) enriched.stderr = String(stderr);
+            if (!enriched.stdout && stdout) enriched.stdout = String(stdout);
+            reject(enriched);
+          } else {
+            resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+          }
+        }
+      );
     });
   }
 

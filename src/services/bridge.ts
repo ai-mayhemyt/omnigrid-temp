@@ -1644,7 +1644,10 @@ export interface ShortsStreamCapabilities {
   ytDlpAvailable: boolean;
   command?: string;
   source?: string;
+  version?: string;
   customPath?: string;
+  customPathError?: string;
+  serverUser?: string;
   bridgeConfigured?: boolean;
   checkedCount?: number;
 }
@@ -1660,7 +1663,10 @@ export async function fetchShortsStreamCapabilities(
       ytDlpAvailable: Boolean(data.ytDlpAvailable),
       command: data.command,
       source: data.source,
+      version: data.version,
       customPath: data.customPath,
+      customPathError: data.customPathError,
+      serverUser: data.serverUser,
       bridgeConfigured: Boolean(data.bridgeConfigured),
       checkedCount: data.checkedCount,
     };

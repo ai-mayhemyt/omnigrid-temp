@@ -383,7 +383,10 @@ export function registerOmniGridProRoutes(ctx: FeatureRoutesContext) {
   let cachedYtDlp: { checkedAt: number; bin: string | null; prefixArgs: string[]; command: string | null } | null = null;
 
   const resolveYtDlpCommand = async (): Promise<{ bin: string | null; prefixArgs: string[]; command: string | null }> => {
-    if (cachedYtDlp && Date.now() - cachedYtDlp.checkedAt < 60_000) {
+    if (
+      cachedYtDlp &&
+      Date.now() - cachedYtDlp.checkedAt < (cachedYtDlp.bin ? 10 * 60_000 : 60_000)
+    ) {
       return cachedYtDlp;
     }
     const cfgPath = String((ctx.loadServerConfig() as { ytDlpPath?: string }).ytDlpPath || '').trim();
@@ -477,7 +480,7 @@ export function registerOmniGridProRoutes(ctx: FeatureRoutesContext) {
 
     for (const c of candidates) {
       if (c.bin.startsWith('/') && !fs.existsSync(c.bin)) continue;
-      const res = await runProcessCapture(c.bin, [...c.prefixArgs, '--version'], 8000);
+      const res = await runProcessCapture(c.bin, [...c.prefixArgs, '--version'], 25_000);
       if (res.code === 0 && res.stdout.trim()) {
         cachedYtDlp = { checkedAt: Date.now(), bin: c.bin, prefixArgs: c.prefixArgs, command: c.label };
         return cachedYtDlp;
